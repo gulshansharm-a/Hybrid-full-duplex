@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hmac
 import json
 import logging
 import os
@@ -10,13 +11,14 @@ import uuid
 from array import array
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
 import uvicorn
 import websockets
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 try:
     from vllm import AsyncEngineArgs, SamplingParams
@@ -40,11 +42,15 @@ HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "9000"))
 API_KEY = os.getenv("AGENT_API_KEY", "")
 DEFAULT_VOICE = "Ahana"
+AMBIENCE_FILE = Path(__file__).with_name("ambience.mp3")
 
 FINAL_SYSTEM = """You are a warm, concise Hindi/Hinglish voice assistant.
 Answer in the same language and script as the user. Keep answers short and spoken, usually 1-3 sentences. State each point once.
 Do not mention ASR, controllers, or internal state. If the user is casual, be casual. If unsure, ask a brief clarifying question.
 If your previous reply was marked interrupted, respond naturally to the latest user message without assuming they heard that reply.
+Speak naturally without tags by default. The only optional tags are [laughs] for an explicit request to laugh or an obvious shared joke, and [excited] for a clear celebration.
+Use at most one, between spoken words in the same sentence, never at the beginning or end. If a tag would sound forced, skip it.
+Example: अरे भाई, [laughs] ये तो मज़ेदार था!
 """
 
 DECISION_INTERVAL = 0.25
@@ -118,6 +124,7 @@ button.danger{background:#2a1519;border-color:#5c2b33;color:#ffb3b3}
 <div class="app">
 <header>
 <div><h1>Voice Agent — Live Console</h1><div class="sub">Live ASR → Gemma WAIT / SPEAK → Maya speech</div></div>
+<nav><a href="/voice-cloning" style="color:var(--info)">Voice Cloning</a></nav>
 <div class="pill" id="pill" data-state="idle"><i class="dot"></i><span id="stateText">idle</span></div>
 </header>
 <main>
@@ -126,7 +133,10 @@ button.danger{background:#2a1519;border-color:#5c2b33;color:#ffb3b3}
 <div><label for="key">API key</label><input id="key" type="password" autocomplete="off" placeholder="paste agent key"></div>
 <div><label for="lang">Language</label><select id="lang"><option value="hi">Hindi</option><option value="en">English</option><option value="mr">Marathi</option><option value="gu">Gujarati</option><option value="ta">Tamil</option><option value="te">Telugu</option></select></div>
 <div><label for="voice">Voice ID</label><select id="voice"><option value="Ahana">Ahana</option></select></div>
+<div><label for="ambienceFile">Background audio file</label><input id="ambienceFile" type="file" accept="audio/*"></div>
+<div><label for="ambienceVolume">Background volume · <span id="ambiencePercent">10%</span></label><input id="ambienceVolume" type="range" min="0" max="100" value="10"></div>
 </div>
+<audio id="ambience" loop preload="none"></audio>
 <div class="btns">
 <button id="start" class="primary">Start mic</button>
 <button id="stop" disabled>Stop</button>
@@ -168,6 +178,47 @@ let nextAudioAt = 0, playing = false;
 let latestReplyId = null;
 let audioStreamEnded = false;
 const keyInput = $('key');
+const ambience = $('ambience');
+let ambienceFileUrl = null;
+let serverAmbience = false;
+function playAmbience(){
+  if (ambience.getAttribute('src') && ambience.volume > 0) {
+    ambience.play().catch(() => {
+      if (busy && ambience.error) logEvent('error', 'Background audio could not play', '');
+    });
+  }
+}
+function stopAmbience(){
+  ambience.pause();
+  if (ambience.readyState > 0) ambience.currentTime = 0;
+}
+function setAmbienceVolume(){
+  const value = Number($('ambienceVolume').value);
+  $('ambiencePercent').textContent = value + '%';
+  ambience.volume = value / 100;
+  localStorage.setItem('ambienceVolume', String(value));
+  if (!value) ambience.pause();
+  else if (busy) playAmbience();
+}
+$('ambienceVolume').value = localStorage.getItem('ambienceVolume') ?? '10';
+setAmbienceVolume();
+$('ambienceVolume').addEventListener('input', setAmbienceVolume);
+$('ambienceFile').addEventListener('change', () => {
+  stopAmbience();
+  const file = $('ambienceFile').files[0];
+  if (ambienceFileUrl) URL.revokeObjectURL(ambienceFileUrl);
+  ambienceFileUrl = file ? URL.createObjectURL(file) : null;
+  if (ambienceFileUrl || serverAmbience) ambience.src = ambienceFileUrl || '/ambience.mp3';
+  else ambience.removeAttribute('src');
+  if (busy) playAmbience();
+});
+fetch('/ambience.mp3', {method:'HEAD', cache:'no-store'}).then(response => {
+  serverAmbience = response.ok;
+  if (serverAmbience && !ambienceFileUrl) {
+    ambience.src = '/ambience.mp3';
+    if (busy) playAmbience();
+  }
+}).catch(() => {});
 const queryKey = new URLSearchParams(location.search).get('key') || '';
 keyInput.value = localStorage.getItem('agentKey') || queryKey;
 fetch('/v1/voices').then(r => {
@@ -417,6 +468,7 @@ async function start(){
   localStorage.setItem('agentKey', key);
   const voice = $('voice').value;
   busy = true; sessionReady = false; $('start').disabled = true; $('voice').disabled = true; resetTurn();
+  playAmbience();
   ws = new WebSocket(wsUrl() + '?key=' + encodeURIComponent(key));
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
@@ -428,7 +480,7 @@ async function start(){
   ws.onerror = () => logEvent('error', 'websocket error', '');
   ws.onclose = e => {
     sessionReady = false;
-    latestReplyId = null; stopPlayback(); stopMic();
+    latestReplyId = null; stopPlayback(); stopMic(); stopAmbience();
     logEvent('ws.close', 'code ' + e.code + (e.reason ? ' · ' + e.reason : ''), '');
     if (e.code === 1008) logEvent('error', 'wrong API key — click Reset key, then paste the correct key', '');
     setState('idle'); $('start').disabled = false; $('voice').disabled = false; $('stop').disabled = true; $('cancel').disabled = true; busy = false;
@@ -438,7 +490,7 @@ async function start(){
 function stop(){
   sessionReady = false;
   sendJson({type:'session.stop'});
-  latestReplyId = null; stopMic(); stopPlayback();
+  latestReplyId = null; stopMic(); stopPlayback(); stopAmbience();
   if (ws) { ws.close(); ws = null; }
   busy = false; $('start').disabled = false; $('voice').disabled = false; $('stop').disabled = true; $('cancel').disabled = true;
   setState('idle'); $('conn').textContent = 'not connected';
@@ -655,6 +707,34 @@ def is_transcript_fragment(text: str) -> bool:
 
 SENTENCE_END = re.compile(r"[.!?।]+(?:\s+|$)")
 SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?।])\s+")
+TTS_SAMPLE_RATE = 24_000
+TTS_TAIL_BYTES = TTS_SAMPLE_RATE * 2 * 240 // 1000
+
+
+def trim_tts_end_burst(pcm: bytes) -> bytes:
+    """Remove a terminal burst separated from speech by a quiet gap."""
+    samples = array("h", pcm)
+    window = TTS_SAMPLE_RATE // 100  # 10 ms
+    quiet_windows = 0
+    energies = [
+        sum(sample * sample for sample in samples[offset:offset + window])
+        for offset in range(0, len(samples) - window + 1, window)
+    ]
+    for index, energy in enumerate(energies):
+        if energy <= window * 60**2:
+            quiet_windows += 1
+            continue
+        # Only discard a burst starting in the last 100 ms, after at
+        # least 60 ms of quiet. Leave 20 ms of that gap as the natural tail.
+        if (
+            len(energies) - index <= 10
+            and quiet_windows >= 6
+            and max(energies[index:]) >= window * 180**2
+            and any(level >= window * 180**2 for level in energies[:index - quiet_windows])
+        ):
+            return pcm[:2 * window * (index - quiet_windows + 2)]
+        quiet_windows = 0
+    return pcm
 
 
 def remove_repeated_sentences(text: str) -> str:
@@ -703,6 +783,124 @@ async def ui() -> HTMLResponse:
 
 app.add_api_route("/", ui, methods=["GET"])
 app.add_api_route("/app", ui, methods=["GET"])
+
+
+@app.api_route("/ambience.mp3", methods=["GET", "HEAD"], response_model=None)
+async def background_audio() -> FileResponse | JSONResponse:
+    if not AMBIENCE_FILE.is_file():
+        return JSONResponse({"detail": "Background audio unavailable"}, status_code=404)
+    return FileResponse(AMBIENCE_FILE, media_type="audio/mpeg")
+
+
+@app.get("/voice-cloning", response_class=HTMLResponse)
+async def voice_cloning_ui() -> str:
+    return r"""<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice Cloning · VANI-FD</title>
+<style>
+body{background:#0b0f14;color:#e8eef5;font:16px system-ui;margin:32px auto;padding:0 18px;max-width:640px}
+a{color:#7cbaff} form{display:grid;gap:16px} label{display:grid;gap:6px}
+input,select,textarea,button{font:inherit;padding:8px;color:inherit;background:#121821;border:1px solid #596c83;border-radius:6px}
+.consent{display:block} .grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(165px,1fr))}
+</style>
+<main>
+<nav><a href="/">← Voice Agent</a></nav>
+<h1>Voice Cloning</h1>
+<p>Upload a clean 3–10 second WAV or FLAC clip of one speaker. Enter exactly what they say.</p>
+<form id="clone">
+  <label>Agent API key<input id="key" type="password" required autocomplete="off"></label>
+  <div class="grid">
+    <label>Voice ID<input id="voice" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]*" placeholder="my-voice"></label>
+    <label>Clip language<select id="lang">
+      <option value="hi">Hindi</option><option value="en">English</option>
+      <option value="as">Assamese</option><option value="bn">Bengali</option><option value="gu">Gujarati</option>
+      <option value="kn">Kannada</option><option value="ml">Malayalam</option><option value="mr">Marathi</option>
+      <option value="or">Odia</option><option value="pa">Punjabi</option><option value="ta">Tamil</option><option value="te">Telugu</option>
+    </select></label>
+  </div>
+  <label>Reference audio<input id="audio" type="file" accept=".wav,.flac" required></label>
+  <label>Exact transcript<textarea id="transcript" rows="3" required maxlength="4000"></textarea></label>
+  <label class="consent"><input id="consent" type="checkbox" required> I own this voice or have the speaker's permission to clone it.</label>
+  <button id="submit">Clone voice</button>
+</form>
+<p id="status" role="status"></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+$('key').value = localStorage.getItem('agentKey') || '';
+$('clone').addEventListener('submit', async event => {
+  event.preventDefault();
+  const file = $('audio').files[0];
+  if (!file || file.size > 12 * 1024 * 1024) {
+    $('status').textContent = 'Choose a WAV or FLAC file up to 12 MB.';
+    return;
+  }
+  $('submit').disabled = true;
+  $('status').textContent = 'Registering voice with Maya…';
+  try {
+    const encoded = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.split(',')[1]);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+    const response = await fetch('/api/voice-clones', {
+      method:'POST', headers:{'Content-Type':'application/json', 'X-API-Key':$('key').value.trim()},
+      body:JSON.stringify({voice_id:$('voice').value, lang:$('lang').value,
+                          ref_text:$('transcript').value, ref_audio_b64:encoded, consent:$('consent').checked})
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || 'Voice registration failed.');
+    $('status').textContent = result.id + ' is ready. Open Voice Agent and select it under Voice ID.';
+  } catch (e) {
+    $('status').textContent = e.message || 'Could not read the reference audio.';
+  } finally {
+    $('submit').disabled = false;
+  }
+});
+</script></html>"""
+
+
+@app.post("/api/voice-clones")
+async def clone_voice(request: Request) -> JSONResponse:
+    supplied = request.headers.get("x-api-key", "")
+    if not API_KEY or not hmac.compare_digest(supplied.encode(), API_KEY.encode()):
+        return JSONResponse({"detail": "Valid agent API key required"}, status_code=401)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 17 * 1024 * 1024:
+            return JSONResponse({"detail": "Reference audio is too large"}, status_code=413)
+        body.extend(chunk)
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeError):
+        return JSONResponse({"detail": "Invalid JSON"}, status_code=400)
+    fields = ("voice_id", "lang", "ref_text", "ref_audio_b64")
+    if not isinstance(payload, dict) or payload.get("consent") is not True or any(
+        not isinstance(payload.get(field), str) or not payload[field].strip() for field in fields
+    ):
+        return JSONResponse({"detail": "Voice ID, language, transcript, audio and consent are required"}, status_code=400)
+    voice_id = payload["voice_id"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", voice_id) or voice_id.casefold() == "plain":
+        return JSONResponse({"detail": "Invalid voice ID"}, status_code=400)
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            registered = await client.get(MAYA_HTTP + "/v1/voices")
+            registered.raise_for_status()
+            if any(voice["id"].casefold() == voice_id.casefold() for voice in registered.json()["voices"]):
+                return JSONResponse({"detail": "Voice ID already exists"}, status_code=409)
+            response = await client.post(
+                MAYA_HTTP + "/v1/voices", json={field: payload[field] for field in fields}
+            )
+        result = response.json()
+    except (httpx.HTTPError, ValueError):
+        return JSONResponse({"detail": "Maya voice registration unavailable"}, status_code=502)
+    if response.status_code == 201:
+        return JSONResponse({"id": result["id"]}, status_code=201)
+    return JSONResponse(
+        {"detail": result.get("error", {}).get("message", "Maya could not register this voice")},
+        status_code=response.status_code,
+    )
 
 
 class Converse:
@@ -1190,10 +1388,14 @@ class Converse:
         pending = b""
         async for chunk in response.aiter_bytes():
             data = pending + chunk
-            end = len(data) - len(data) % 2
+            available = max(0, len(data) - TTS_TAIL_BYTES)
+            end = available - available % 2
             for offset in range(0, end, 4800):
-                await self.send_audio(reply_id, data[offset:min(offset + 4800, end)], 24000)
+                await self.send_audio(reply_id, data[offset:min(offset + 4800, end)], TTS_SAMPLE_RATE)
             pending = data[end:]
+        tail = trim_tts_end_burst(pending[:len(pending) - len(pending) % 2])
+        for offset in range(0, len(tail), 4800):
+            await self.send_audio(reply_id, tail[offset:offset + 4800], TTS_SAMPLE_RATE)
 
     async def interrupt(self, reason: str, *, notify: bool = True) -> None:
         reply_id, self.reply_id = self.reply_id, None

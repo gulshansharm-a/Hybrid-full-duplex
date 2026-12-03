@@ -2,6 +2,7 @@
 !.gitignore
 !README.md
 !main.py
+!ambience.mp3
 !remote_helper.py
 !bootstrap.sh
 !start_*.sh
