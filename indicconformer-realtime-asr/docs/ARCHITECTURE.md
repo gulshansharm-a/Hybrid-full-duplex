@@ -194,6 +194,8 @@ Primary source guarantees:
 `VADProvider` is process-owned and creates one `VADStream` per connection. The
 provider returns only finite probabilities in `[0, 1]`; the transport owns
 thresholds, hysteresis, endpoint durations, speech events, and commit policy.
+The native transport reads `ASR_VAD_SPEECH_END_MS` at startup. It defaults to
+600 ms and accepts positive multiples of the 20 ms frame duration.
 
 Silero specifics:
 

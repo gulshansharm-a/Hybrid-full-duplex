@@ -19,6 +19,7 @@ export ASR_MODEL_MANIFEST=/root/voice-agent/models/indicconformer/model-manifest
 export ASR_OFFLINE=true
 export ASR_REQUIRE_CUDA=true
 export ASR_VAD_PROVIDER=webrtc
+export ASR_VAD_SPEECH_END_MS=500
 export ASR_VAD_WEBRTC_MODE=1
 
 exec uv run uvicorn app.main:app --host 127.0.0.1 --port 8000

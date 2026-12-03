@@ -187,6 +187,8 @@ uses the `server_vad.threshold` supplied in `session.update`. Silero consumes
 contiguous 512-sample windows while preserving its recurrent/context state;
 the 20 ms transport frame is never zero-padded or dropped. WebRTC resamples
 24 kHz input statefully to its exact 16 kHz frame contract.
+For the native silence endpoint, see `ASR_VAD_SPEECH_END_MS` in the
+[VAD architecture](docs/ARCHITECTURE.md#vad-architecture).
 
 Provision or verify the immutable Silero ONNX model and license outside the
 serving process:

@@ -144,7 +144,10 @@ def create_app(
     application.state.engine = None
     application.state.scheduler = None
     application.state.vad_provider = None
-    websocket_config = WebSocketConfig(vad_threshold=runtime_settings.vad_speech_threshold)
+    websocket_config = WebSocketConfig(
+        vad_threshold=runtime_settings.vad_speech_threshold,
+        speech_end_ms=runtime_settings.vad_speech_end_ms,
+    )
     realtime_connections = ConnectionRegistry(websocket_config.max_sessions)
     application.state.realtime_connections = realtime_connections
     install_metrics(application)

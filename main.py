@@ -4,10 +4,13 @@ import json
 import logging
 import os
 import re
+import time
+import unicodedata
 import uuid
+from array import array
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from dataclasses import dataclass
+from typing import Any
 
 import httpx
 import uvicorn
@@ -20,11 +23,6 @@ try:
 except ImportError:
     from vllm.engine.arg_utils import AsyncEngineArgs
     from vllm.sampling_params import SamplingParams
-
-try:
-    from vllm.inputs.data import StreamingInput
-except ImportError:
-    from vllm.engine.protocol import StreamingInput
 
 try:
     from vllm.v1.engine.async_llm import AsyncLLM
@@ -41,26 +39,20 @@ MAYA_HTTP = os.getenv("MAYA_HTTP", "http://127.0.0.1:8080")
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "9000"))
 API_KEY = os.getenv("AGENT_API_KEY", "")
-
-SYSTEM = """You are a realtime dialogue controller for a Hindi/Hinglish voice agent.
-Read incremental ASR text and output exactly one action token.
-A = send a short backchannel such as hmm/haan/achha.
-L = keep listening, say nothing.
-F = the user's turn is complete; generate a final answer.
-W = wait because the utterance looks incomplete.
-Never output words. Output exactly one token: A, L, F, or W.
-State includes language, whether an ACK was already sent, and the latest stable transcript.
-Incomplete speech often ends with aur, kyunki, agar, and, because, if, ya, toh, matlab, or a dangling comma.
-"""
+DEFAULT_VOICE = "Ahana"
 
 FINAL_SYSTEM = """You are a warm, concise Hindi/Hinglish voice assistant.
-Answer in the same language and script as the user. Keep answers short and spoken, usually 1-4 sentences.
+Answer in the same language and script as the user. Keep answers short and spoken, usually 1-3 sentences. State each point once.
 Do not mention ASR, controllers, or internal state. If the user is casual, be casual. If unsure, ask a brief clarifying question.
+If your previous reply was marked interrupted, respond naturally to the latest user message without assuming they heard that reply.
 """
 
-DRAFT_SYSTEM = FINAL_SYSTEM + """ If extra user words arrive later, naturally extend or revise your answer using all of them. If a previous draft is shown, build on it instead of starting from scratch."""
-
-DRAFT_MIN_CHARS = int(os.getenv("DRAFT_MIN_CHARS", "10"))
+DECISION_INTERVAL = 0.25
+PAUSE_FRAMES = 25  # 500 ms in the native 20 ms PCM stream.
+MIC_VOICE_RMS = float(os.getenv("MIC_VOICE_RMS", "0.009"))
+CONTINUATION_GAP_SECONDS = 2.5
+INTERRUPTED_REPLY = "[The previous assistant reply was interrupted before playback finished.]"
+FINAL_MAX_TOKENS = int(os.getenv("FINAL_MAX_TOKENS", "192"))
 
 WEB_UI = r"""<!doctype html>
 <html lang="en">
@@ -125,7 +117,7 @@ button.danger{background:#2a1519;border-color:#5c2b33;color:#ffb3b3}
 <body>
 <div class="app">
 <header>
-<div><h1>Voice Agent — Live Console</h1><div class="sub">Continuous ASR → controller → Gemma answer → Maya speech</div></div>
+<div><h1>Voice Agent — Live Console</h1><div class="sub">Live ASR → Gemma WAIT / SPEAK → Maya speech</div></div>
 <div class="pill" id="pill" data-state="idle"><i class="dot"></i><span id="stateText">idle</span></div>
 </header>
 <main>
@@ -133,6 +125,7 @@ button.danger{background:#2a1519;border-color:#5c2b33;color:#ffb3b3}
 <div class="grid">
 <div><label for="key">API key</label><input id="key" type="password" autocomplete="off" placeholder="paste agent key"></div>
 <div><label for="lang">Language</label><select id="lang"><option value="hi">Hindi</option><option value="en">English</option><option value="mr">Marathi</option><option value="gu">Gujarati</option><option value="ta">Tamil</option><option value="te">Telugu</option></select></div>
+<div><label for="voice">Voice ID</label><select id="voice"><option value="Ahana">Ahana</option></select></div>
 </div>
 <div class="btns">
 <button id="start" class="primary">Start mic</button>
@@ -145,13 +138,14 @@ button.danger{background:#2a1519;border-color:#5c2b33;color:#ffb3b3}
 <div class="small"><span id="conn">not connected</span> · frames <span id="frames">0</span> · <span id="note">headphones recommended</span></div>
 <div class="metrics">
 <div class="metric"><b id="mPartial">—</b><span>first partial</span></div>
-<div class="metric"><b id="mDraft">—</b><span>first draft</span></div>
+<div class="metric"><b id="mDraft">—</b><span>early reply</span></div>
 <div class="metric"><b id="mFinal">—</b><span>asr final</span></div>
 <div class="metric"><b id="mDecision">—</b><span>decision</span></div>
 <div class="metric"><b id="mAudio">—</b><span>first audio</span></div>
 <div class="metric"><b id="mTotal">—</b><span>total</span></div>
 </div>
 <div class="card"><div class="k">Live transcript</div><div class="v" id="partial">—</div></div>
+<div class="card"><div class="k">Transcript sent to Gemma</div><div class="v" id="llmInput">—</div><div class="small" id="llmState">Listening</div></div>
 <div class="card"><div class="k">Final user utterance</div><div class="v" id="final">—</div></div>
 <div class="card"><div class="k">Assistant answer</div><div class="v" id="answer">—</div></div>
 </section>
@@ -166,21 +160,34 @@ button.danger{background:#2a1519;border-color:#5c2b33;color:#ffb3b3}
 const $ = id => document.getElementById(id);
 const logBox = $('logs');
 let ws = null, micCtx = null, playCtx = null, stream = null, source = null, processor = null, sink = null;
-let micOn = false, busy = false, sessionReady = false, frames = 0, inSpeech = false, speechStart = 0, lastVoice = 0, committed = true, barged = false, currentState = 'idle', echoFloor = 0.03, highVoiceFrames = 0, echoGateActive = false;
-let firstPartial = false, finalAt = 0, commitAt = 0, audioChunks = 0, audioRow = null, framesSinceSpeech = 0, lastAudioLabel = '', draftRow = null, draftAt = 0;
-let audioQueue = [], activeSources = new Set(), playing = false;
+let micOn = false, busy = false, sessionReady = false, frames = 0, speechStart = 0;
+let firstPartial = false, audioChunks = 0, audioRow = null;
+const PLAYBACK_BUFFER_SECONDS = 0.12;
+const activeSources = new Set();
+let nextAudioAt = 0, playing = false;
+let latestReplyId = null;
+let audioStreamEnded = false;
 const keyInput = $('key');
 const queryKey = new URLSearchParams(location.search).get('key') || '';
 keyInput.value = localStorage.getItem('agentKey') || queryKey;
+fetch('/v1/voices').then(r => {
+  if (!r.ok) throw new Error('Voice list unavailable');
+  return r.json();
+}).then(({voices}) => {
+  if (!voices.length) return;
+  const voice = $('voice'), selected = voice.value;
+  voice.replaceChildren(...voices.map(({id}) => new Option(id, id)));
+  if (voices.some(({id}) => id === selected)) voice.value = selected;
+}).catch(e => logEvent('error', e.message, ''));
 
-function setState(s){ currentState = s; $('pill').dataset.state = s; $('stateText').textContent = s; }
+function setState(s){ $('pill').dataset.state = s; $('stateText').textContent = s; }
 function metric(id, v){ $(id).textContent = (typeof v !== 'number' || !isFinite(v)) ? '—' : Math.round(v) + ' ms'; }
 function deltaMs(t){ return t ? performance.now() - t : null; }
 function nowMs(t){ const d = deltaMs(t); return d === null ? '—' : Math.round(d) + ' ms'; }
-function resetTurn(){ firstPartial = false; finalAt = 0; commitAt = 0; audioChunks = 0; audioRow = null; framesSinceSpeech = 0; barged = false; draftRow = null; draftAt = 0; $('answer').textContent = ''; ['mPartial','mDraft','mFinal','mDecision','mAudio','mTotal'].forEach(id => metric(id, null)); }
+function resetTurn(){ firstPartial = false; audioChunks = 0; audioRow = null; $('answer').textContent = ''; ['mPartial','mDraft','mFinal','mDecision','mAudio','mTotal'].forEach(id => metric(id, null)); }
 function clsFor(t){
   if (t.includes('error') || t.includes('failed') || t === 'tts.cancelled') return 'err';
-  if (t === 'asr.final' || t === 'response.draft' || t === 'draft.start' || t === 'response.text' || t === 'tts.end' || t === 'session.ready') return 'ok';
+  if (t === 'asr.final' || t === 'response.text' || t === 'tts.end' || t === 'session.ready') return 'ok';
   if (t === 'decision' || t === 'input.commit' || t === 'barge_in') return 'warn';
   if (t === 'tts.audio' || t === 'tts.start') return 'audio';
   return '';
@@ -204,38 +211,37 @@ function wsUrl(){
   return proto + location.host + '/ws/converse';
 }
 function stopPlayback(){
-  for (const s of activeSources) { try { s.stop(); } catch (e) {} }
-  activeSources.clear(); audioQueue = []; playing = false;
+  for (const s of activeSources) { s.onended = null; try { s.stop(); } catch (e) {} }
+  activeSources.clear(); nextAudioAt = 0; playing = false;
+  audioStreamEnded = false;
 }
-function playNext(){
-  if (playing || !audioQueue.length || !playCtx) return;
+function reportPlaybackDone(){
+  if (!audioStreamEnded || playing || !latestReplyId) return;
+  audioStreamEnded = false;
+  sendJson({type:'playback.done', reply_id:latestReplyId});
+}
+function scheduleAudio(buffer){
+  const now = playCtx.currentTime;
+  if (nextAudioAt <= now) nextAudioAt = now + PLAYBACK_BUFFER_SECONDS;
   const src = playCtx.createBufferSource();
-  src.buffer = audioQueue.shift();
+  src.buffer = buffer;
   activeSources.add(src);
-  src.onended = () => { activeSources.delete(src); playing = false; playNext(); };
+  src.onended = () => {
+    activeSources.delete(src); playing = activeSources.size > 0;
+    reportPlaybackDone();
+  };
   src.connect(playCtx.destination);
-  src.start();
+  src.start(nextAudioAt);
+  nextAudioAt += buffer.duration;
   playing = true;
 }
-function decodePcm(b64){
+function decodePcm(b64, sampleRate){
   const bin = atob(b64), bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   const pcm = new Int16Array(bytes.buffer);
-  const buf = playCtx.createBuffer(1, pcm.length, 24000), ch = buf.getChannelData(0);
+  const buf = playCtx.createBuffer(1, pcm.length, sampleRate), ch = buf.getChannelData(0);
   for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
   return buf;
-}
-function commitTurn(){
-  if (!sessionReady || !ws || ws.readyState !== 1) {
-    logEvent('error', 'cannot commit: websocket not connected', '');
-    return;
-  }
-  if (committed || !speechStart) return;
-  if (framesSinceSpeech < 8) { committed = true; inSpeech = false; return; }
-  committed = true; commitAt = performance.now(); inSpeech = false;
-  sendJson({type:'input.commit'});
-  setState('thinking');
-  logEvent('input.commit', 'silence detected, forcing ASR final', framesSinceSpeech + ' frames');
 }
 async function startMic(){
   if (micOn) return;
@@ -246,47 +252,38 @@ async function startMic(){
   await micCtx.resume();
   stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
   source = micCtx.createMediaStreamSource(stream);
-  processor = micCtx.createScriptProcessor(4096, 1, 1);
+  processor = micCtx.createScriptProcessor(1024, 1, 1);
   sink = micCtx.createGain(); sink.gain.value = 0;
+  const samplesPerOutput = micCtx.sampleRate / 16000;
+  let sampleSum = 0, sampleWeight = 0, frameOffset = 0;
+  let frame = new Int16Array(320);
   processor.onaudioprocess = e => {
     const data = e.inputBuffer.getChannelData(0);
     let sum = 0;
     for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
-    const rms = Math.sqrt(sum / data.length), t = performance.now();
+    const rms = Math.sqrt(sum / data.length);
     $('level').style.width = Math.min(100, Math.round(rms * 900)) + '%';
-    if (playing || currentState === 'speaking') {
-      if (!echoGateActive) {
-        echoGateActive = true; echoFloor = 0.03; highVoiceFrames = 0;
-        logEvent('echo.gate', 'mic paused while agent speaks', 'ASR muted');
+    if (!micOn || !sessionReady || !ws || ws.readyState !== 1) return;
+    for (const sample of data) {
+      let weight = 1;
+      while (weight > 0) {
+        const take = Math.min(weight, samplesPerOutput - sampleWeight);
+        sampleSum += sample * take;
+        sampleWeight += take;
+        weight -= take;
+        if (sampleWeight < samplesPerOutput) continue;
+        const output = sampleSum / samplesPerOutput;
+        frame[frameOffset++] = Math.max(-32768, Math.min(32767, Math.round(output * 32767)));
+        sampleSum = sampleWeight = 0;
+        if (frameOffset === frame.length) {
+          ws.send(frame.buffer);
+          frames++;
+          frame = new Int16Array(320);
+          frameOffset = 0;
+        }
       }
-      echoFloor = Math.max(echoFloor * 0.995, rms);
-      const threshold = Math.max(0.09, Math.min(0.22, echoFloor * 1.8));
-      highVoiceFrames = rms > threshold ? highVoiceFrames + 1 : 0;
-      if (highVoiceFrames >= 2 && !barged) {
-        barged = false; stopPlayback(); sendJson({type:'barge_in'});
-        setState('listening'); inSpeech = true; speechStart = t; committed = false; framesSinceSpeech = 0; echoGateActive = false;
-        logEvent('barge_in', 'voice interrupted playback', rms.toFixed(3));
-      }
-      return;
     }
-    if (echoGateActive) {
-      echoGateActive = false; highVoiceFrames = 0;
-      logEvent('echo.gate', 'mic resumed', 'ASR active');
-    }
-    if (rms > 0.025) {
-      lastVoice = t;
-      if (!inSpeech) { inSpeech = true; speechStart = t; committed = false; resetTurn(); }
-      framesSinceSpeech++;
-    }
-    for (let off = 0; off < data.length; off += 320) {
-      const frame = new Int16Array(320);
-      for (let j = 0; j < 320; j++) {
-        const v = data[off + j] || 0;
-        frame[j] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
-      }
-      if (micOn && sessionReady && ws && ws.readyState === 1) { ws.send(frame.buffer); frames++; $('frames').textContent = frames; }
-    }
-    if (inSpeech && !committed && t - lastVoice > 700) commitTurn();
+    $('frames').textContent = frames;
   };
   source.connect(processor); processor.connect(sink); sink.connect(micCtx.destination);
   micOn = true;
@@ -306,11 +303,27 @@ function onMessage(raw){
   let m;
   try { m = JSON.parse(raw); } catch (e) { return; }
   const type = m.type || 'event';
+  if (type === 'response.start') {
+    if (!m.reply_id) return;
+    latestReplyId = m.reply_id;
+    resetTurnAudioOnly();
+  } else if ((type.startsWith('tts.') || type.startsWith('response.'))
+             && (!m.reply_id || m.reply_id !== latestReplyId)) {
+    return;
+  }
   switch (type) {
     case 'session.ready':
       sessionReady = true;
       setState('ready'); $('conn').textContent = 'connected · ' + location.host;
-      logEvent(type, 'session ' + (m.session_id || ''), m.sample_rate + ' Hz');
+      logEvent(type, 'session ' + (m.session_id || ''), (m.voice || '') + ' · ' + m.sample_rate + ' Hz');
+      break;
+    case 'speech.started':
+      if (playing) break;
+      resetTurn();
+      speechStart = performance.now();
+      $('llmInput').textContent = '—';
+      $('llmState').textContent = 'Listening';
+      setState('listening');
       break;
     case 'asr.partial':
       $('partial').textContent = m.text || '';
@@ -318,62 +331,72 @@ function onMessage(raw){
       logEvent(type, m.text || '', m.stable ? ('stable: ' + m.stable) : '');
       break;
     case 'asr.final':
+      if (!m.text) break;
       $('partial').textContent = '';
       $('final').textContent = m.text || '';
-      if (m.text) finalAt = performance.now();
       metric('mFinal', deltaMs(speechStart));
-      setState('thinking');
       logEvent(type, m.text || '', nowMs(speechStart));
       break;
+    case 'decision.input':
+      $('llmInput').textContent = m.text;
+      $('llmState').textContent = 'Checking whether to speak…';
+      logEvent(type, m.text, 'input ' + m.transcript_id);
+      break;
+    case 'input.continued':
+      logEvent(type, 'Continuing the previous utterance', m.transcript_id);
+      break;
+    case 'input.interrupted':
+      logEvent(type, 'Gemma will know the previous reply was interrupted', m.previous_reply_id);
+      break;
     case 'decision':
-      metric('mDecision', deltaMs(finalAt));
-      logEvent(type, 'controller chose ' + m.action, '');
+      metric('mDecision', deltaMs(speechStart));
+      if (m.action === 'SPEAK') metric('mDraft', deltaMs(speechStart));
+      $('llmState').textContent = m.action === 'SPEAK' ? 'SPEAK · starting reply' : 'WAIT · still listening';
+      logEvent(type, m.action, 'live transcript');
       break;
-    case 'ack':
-      logEvent(type, m.text || '', '');
-      break;
-    case 'draft.start':
-      draftAt = performance.now(); draftRow = null; $('answer').textContent = '';
-      metric('mDraft', deltaMs(speechStart));
-      logEvent(type, m.text || '', 'early generation');
-      break;
-    case 'response.draft':
-      $('answer').textContent = m.text || '';
-      if (!draftRow) draftRow = logEvent(type, m.text || '', 'streaming');
-      else { draftRow.querySelector('.msg').textContent = m.text || ''; draftRow.querySelector('.badge').textContent = (m.text || '').length + ' chars'; }
+    case 'input.pause':
+      logEvent(type, m.text || '', 'mic pause · 500 ms');
       break;
     case 'response.start':
       setState('thinking');
-      logEvent(type, '', '');
+      $('answer').textContent = '';
+      $('llmInput').textContent = m.text;
+      $('llmState').textContent = 'Generating reply…';
+      logEvent(type, m.early ? 'Gemma: SPEAK' : 'mic pause → reply', m.reply_id);
+      break;
+    case 'response.partial':
+      $('answer').textContent = m.text || '';
       break;
     case 'response.text':
       $('answer').textContent = m.text || '';
       logEvent(type, m.text || '', (m.text || '').length + ' chars');
       break;
     case 'tts.start':
-      resetTurnAudioOnly(); setState('speaking'); lastAudioLabel = 'final';
+      setState('speaking');
+      $('llmState').textContent = 'Speaking';
       logEvent(type, '', m.sample_rate + ' Hz');
       break;
     case 'tts.audio':
-      lastAudioLabel = m.label || 'final';
-      if (lastAudioLabel === 'final' && !audioChunks) { metric('mAudio', deltaMs(finalAt)); audioRow = logEvent(type, 'PCM16 stream started', m.encoding || ''); }
-      if (lastAudioLabel === 'final') audioChunks++;
-      audioQueue.push(decodePcm(m.audio));
-      playNext();
+      if (!audioChunks) { metric('mAudio', deltaMs(speechStart)); audioRow = logEvent(type, 'PCM16 stream started', m.encoding || ''); }
+      audioChunks++;
+      scheduleAudio(decodePcm(m.audio, m.sample_rate || 24000));
       break;
     case 'tts.end':
-      if (lastAudioLabel === 'final') {
-        if (audioRow) audioRow.querySelector('.badge').textContent = audioChunks + ' chunks';
-        metric('mTotal', deltaMs(commitAt));
-        logEvent(type, m.reason || '', audioChunks + ' chunks');
-      }
+      audioStreamEnded = true;
+      reportPlaybackDone();
+      if (audioRow) audioRow.querySelector('.badge').textContent = audioChunks + ' chunks';
+      metric('mTotal', deltaMs(speechStart));
+      logEvent(type, m.reason || '', audioChunks + ' chunks');
       break;
     case 'tts.cancelled':
+      latestReplyId = null;
       stopPlayback(); setState('listening');
-      logEvent(type, 'playback stopped', '');
+      $('llmState').textContent = 'Listening';
+      logEvent(type, 'playback stopped', m.reason || '');
       break;
     case 'response.done':
-      setState(commitAt ? 'ready' : 'idle');
+      setState('ready');
+      $('llmState').textContent = 'Listening';
       logEvent(type, '', '');
       break;
     case 'session.stopped':
@@ -386,41 +409,48 @@ function onMessage(raw){
       logEvent(type, JSON.stringify(m).slice(0, 180), '');
   }
 }
-function resetTurnAudioOnly(){ audioChunks = 0; audioRow = null; barged = false; stopPlayback(); }
+function resetTurnAudioOnly(){ audioChunks = 0; audioRow = null; stopPlayback(); }
 async function start(){
   if (busy) return;
   const key = keyInput.value.trim();
   if (!key) { logEvent('error', 'API key required', ''); keyInput.focus(); return; }
   localStorage.setItem('agentKey', key);
-  busy = true; sessionReady = false; $('start').disabled = true; resetTurn();
+  const voice = $('voice').value;
+  busy = true; sessionReady = false; $('start').disabled = true; $('voice').disabled = true; resetTurn();
   ws = new WebSocket(wsUrl() + '?key=' + encodeURIComponent(key));
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
     logEvent('ws.open', wsUrl(), '');
-    sendJson({type:'session.start', language:$('lang').value, mode:'latency', voice:'plain'});
+    sendJson({type:'session.start', language:$('lang').value, mode:'latency', voice});
     $('stop').disabled = false; $('cancel').disabled = false;
   };
   ws.onmessage = e => onMessage(e.data);
   ws.onerror = () => logEvent('error', 'websocket error', '');
   ws.onclose = e => {
     sessionReady = false;
+    latestReplyId = null; stopPlayback(); stopMic();
     logEvent('ws.close', 'code ' + e.code + (e.reason ? ' · ' + e.reason : ''), '');
     if (e.code === 1008) logEvent('error', 'wrong API key — click Reset key, then paste the correct key', '');
-    setState('idle'); $('start').disabled = false; $('stop').disabled = true; $('cancel').disabled = true; busy = false;
+    setState('idle'); $('start').disabled = false; $('voice').disabled = false; $('stop').disabled = true; $('cancel').disabled = true; busy = false;
   };
   try { await startMic(); } catch (e) { logEvent('error', 'mic failed: ' + e.message, ''); }
 }
 function stop(){
   sessionReady = false;
   sendJson({type:'session.stop'});
-  stopMic(); stopPlayback();
+  latestReplyId = null; stopMic(); stopPlayback();
   if (ws) { ws.close(); ws = null; }
-  busy = false; $('start').disabled = false; $('stop').disabled = true; $('cancel').disabled = true;
+  busy = false; $('start').disabled = false; $('voice').disabled = false; $('stop').disabled = true; $('cancel').disabled = true;
   setState('idle'); $('conn').textContent = 'not connected';
 }
 $('start').addEventListener('click', start);
 $('stop').addEventListener('click', stop);
-$('cancel').addEventListener('click', () => { sendJson({type:'barge_in'}); stopPlayback(); setState('listening'); logEvent('barge_in', 'manual cancel sent', ''); });
+$('cancel').addEventListener('click', () => {
+  if (!latestReplyId) return;
+  sendJson({type:'barge_in', reply_id:latestReplyId});
+  latestReplyId = null; stopPlayback(); setState('listening');
+  logEvent('barge_in', 'manual cancel sent', '');
+});
 $('clear').addEventListener('click', () => { logBox.innerHTML = ''; });
 $('resetKey').addEventListener('click', () => { localStorage.removeItem('agentKey'); keyInput.value = ''; logEvent('key.reset', 'saved key cleared', ''); });
 setInterval(() => { $('clk').textContent = new Date().toLocaleTimeString(); }, 1000);
@@ -441,51 +471,30 @@ LANG_NAME = {
     "kn": "Kannada",
 }
 
-ACK_TEXT = {
-    "hi": "हाँ, अच्छा।",
-    "en": "Mm-hm, right.",
-    "mr": "हो, ठीक आहे.",
-    "gu": "હા, સારું.",
-    "ta": "ஆம், சரி.",
-    "te": "అవును, సరి.",
-    "ml": "അതെ, ശരി.",
-    "kn": "ಹೌದು, ಸರಿ.",
-}
-
-VALID_ACTIONS = {"A": "ACK", "L": "LISTEN", "F": "FINAL", "W": "WAIT"}
-INCOMPLETE = ("aur", "kyunki", "agar", "ya", "toh", "matlab", "and", "because", "if", "but", "so", ",")
-
-
 @dataclass
 class SessionState:
     sid: str
     language: str = "hi"
-    voice: str = "plain"
+    voice: str = DEFAULT_VOICE
     mode: str = "latency"
     committed: str = ""
     last_partial: str = ""
-    ack_sent: bool = False
-    speaking: bool = False
-    finalized: bool = False
-    listener_task: asyncio.Task | None = None
-    tts_task: asyncio.Task | None = None
-    tts_ws: Any = None
-    tts_context: str | None = None
-    tts_cancel: asyncio.Event | None = None
-    input_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
-    input_done: asyncio.Event = field(default_factory=asyncio.Event)
-    draft_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
-    draft_task: asyncio.Task | None = None
-    draft_started: bool = False
-    draft_prefix: str = ""
-    draft_text: str = ""
+
+
+@dataclass
+class InputTurn:
+    id: str
+    text: str
+    ended_at: float
+    reply_id: str | None = None
+    history_start: int | None = None
+    interrupted: bool = False
 
 
 class Gemma:
     def __init__(self) -> None:
         self.llm: Any = None
         self.tokenizer: Any = None
-        self.action_ids: dict[str, int] = {}
 
     async def start(self) -> None:
         args = AsyncEngineArgs(
@@ -496,6 +505,7 @@ class Gemma:
             max_num_seqs=int(os.getenv("VLLM_MAX_SEQS", "2")),
             enforce_eager=True,
             disable_log_stats=True,
+            enable_prefix_caching=True,
             seed=0,
         )
         self.llm = AsyncLLM.from_engine_args(args)
@@ -505,39 +515,10 @@ class Gemma:
             self.tokenizer = None
         if self.tokenizer is None:
             raise RuntimeError("Gemma tokenizer unavailable")
-        for label in VALID_ACTIONS:
-            ids = self.tokenizer.encode(label, add_special_tokens=False)
-            if len(ids) != 1:
-                raise RuntimeError(f"Action token {label!r} is not a single token: {ids}")
-            self.action_ids[label] = ids[0]
-        log.info("Gemma loaded: %s actions=%s", MODEL, self.action_ids)
+        log.info("Gemma loaded: %s", MODEL)
 
-    def decode(self, token_id: int) -> str:
-        try:
-            text = self.tokenizer.decode([token_id], skip_special_tokens=True).strip()
-        except Exception:
-            text = ""
-        return text
-
-    def action_from_token(self, token_id: int) -> str | None:
-        for label, tid in self.action_ids.items():
-            if tid == token_id:
-                return label
-        text = self.decode(token_id).upper()
-        return text if text in VALID_ACTIONS else None
-
-    def sampling(self, final: bool = False) -> Any:
-        kwargs: dict[str, Any] = {
-            "temperature": 0.0 if not final else 0.6,
-            "max_tokens": 1 if not final else int(os.getenv("FINAL_MAX_TOKENS", "256")),
-            "top_p": 1.0 if not final else 0.9,
-        }
-        if not final:
-            try:
-                kwargs["allowed_token_ids"] = list(self.action_ids.values())
-            except Exception:
-                pass
-        return SamplingParams(**kwargs)
+    def sampling(self) -> Any:
+        return SamplingParams(temperature=0.6, max_tokens=FINAL_MAX_TOKENS, top_p=0.9)
 
     def tokenize(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False)
@@ -558,104 +539,54 @@ class Gemma:
         text = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
         return self.tokenize(text)
 
-    async def decide(self, queue: asyncio.Queue, on_action: Any) -> None:
-        request_id = "listen-" + uuid.uuid4().hex
-
-        async def inputs() -> AsyncIterator[Any]:
-            first = await queue.get()
-            if first is None:
-                return
-            yield StreamingInput(prompt={"type": "token", "prompt_token_ids": first})
-            while True:
-                item = await queue.get()
-                if item is None:
-                    return
-                yield StreamingInput(prompt={"type": "token", "prompt_token_ids": item})
-
+    async def abort(self, request_id: str | None) -> None:
+        if not request_id:
+            return
         try:
-            async for output in self.llm.generate(
-                prompt=inputs(),
-                sampling_params=self.sampling(False),
-                request_id=request_id,
-            ):
-                if not output.outputs:
-                    continue
-                token_ids = output.outputs[0].token_ids
-                if not token_ids:
-                    continue
-                action = self.action_from_token(int(token_ids[-1]))
-                if action:
-                    await on_action(action)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log.exception("listener failed: %s", exc)
+            await self.llm.abort(request_id)
+        except Exception:
+            pass
 
-    async def respond(
+    async def should_speak(
+        self, transcript: str, history: list[dict[str, str]], request_id: str
+    ) -> bool:
+        prompt = self.chat_tokens([
+            {"role": "system", "content": (
+                "You decide whether to start a spoken answer while the user may still be talking. "
+                "Output S only if the latest live transcript already contains a complete, clear "
+                "question or request that can be answered now. Output W for greetings, noise, "
+                "unfinished thoughts, lists that may continue, or uncertainty. If the latest words "
+                "continue an earlier question but trail off, choose W. Output one letter."
+            )},
+            *history[-4:],
+            {"role": "user", "content": transcript},
+        ])
+        speak = self.tokenize("S")
+        wait = self.tokenize("W")
+        if len(speak) != 1 or len(wait) != 1:
+            return False
+        async for output in self.llm.generate(
+            prompt=prompt, request_id=request_id,
+            sampling_params=SamplingParams(
+                temperature=0, max_tokens=1, allowed_token_ids=speak + wait,
+            ),
+        ):
+            if output.outputs and output.outputs[0].token_ids:
+                return list(output.outputs[0].token_ids) == speak
+        return False
+
+    async def _stream(
         self,
-        transcript: str,
-        language: str,
-        history: list[dict[str, str]],
-        seed: str | None = None,
+        prompt: list[int],
+        on_text: Any,
+        request_id: str,
     ) -> str:
-        lang = LANG_NAME.get(language, language)
-        system = DRAFT_SYSTEM if seed else FINAL_SYSTEM
-        messages = [
-            {"role": "system", "content": system + f" Language: {lang}."},
-            *history[-8:],
-        ]
-        if seed:
-            messages.append({"role": "assistant", "content": seed})
-        messages.append({"role": "user", "content": transcript})
-        prompt = self.chat_tokens(messages)
         text = ""
         try:
             async for output in self.llm.generate(
                 prompt=prompt,
-                sampling_params=self.sampling(True),
-                request_id="final-" + uuid.uuid4().hex,
-            ):
-                if output.outputs:
-                    text = output.outputs[0].text
-        except Exception as exc:
-            log.exception("final generation failed: %s", exc)
-        return clean_answer(text)
-
-    async def respond_stream(
-        self,
-        queue: asyncio.Queue,
-        on_text: Any,
-        language: str,
-        history: list[dict[str, str]],
-        seed: str | None = None,
-    ) -> str:
-        lang = LANG_NAME.get(language, language)
-        messages = [
-            {"role": "system", "content": DRAFT_SYSTEM + f" Language: {lang}."},
-            *history[-8:],
-        ]
-        if seed:
-            messages.append({"role": "assistant", "content": seed})
-        first = await queue.get()
-        if first is None:
-            return ""
-        messages.append({"role": "user", "content": first})
-        prompt = self.chat_tokens(messages)
-
-        async def inputs() -> AsyncIterator[Any]:
-            yield StreamingInput(prompt={"type": "token", "prompt_token_ids": prompt})
-            while True:
-                item = await queue.get()
-                if item is None:
-                    return
-                yield StreamingInput(prompt={"type": "token", "prompt_token_ids": item})
-
-        text = ""
-        try:
-            async for output in self.llm.generate(
-                prompt=inputs(),
-                sampling_params=self.sampling(True),
-                request_id="draft-" + uuid.uuid4().hex,
+                sampling_params=self.sampling(),
+                request_id=request_id,
             ):
                 if not output.outputs:
                     continue
@@ -666,9 +597,30 @@ class Gemma:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.exception("draft generation failed: %s", exc)
+            log.exception("generation failed: %s", exc)
         return text
 
+    def answer_messages(
+        self, transcript: str, language: str, history: list[dict[str, str]]
+    ) -> list[dict[str, str]]:
+        lang = LANG_NAME.get(language, language)
+        return [
+            {"role": "system", "content": FINAL_SYSTEM + f" Language: {lang}."},
+            *history[-8:],
+            {"role": "user", "content": transcript},
+        ]
+
+    async def respond_stream(
+        self,
+        transcript: str,
+        on_text: Any,
+        language: str,
+        history: list[dict[str, str]],
+        request_id: str,
+    ) -> str:
+        messages = self.answer_messages(transcript, language, history)
+        prompt = self.chat_tokens(messages)
+        return await self._stream(prompt, on_text, request_id)
 
 def clean_answer(text: str) -> str:
     text = re.sub(r"<\|channel\|>thought.*?<\|channel\|>", "", text, flags=re.S)
@@ -680,15 +632,40 @@ def clean_answer(text: str) -> str:
 
 app = FastAPI(title="Full-duplex voice orchestrator")
 gemma = Gemma()
-ack_cache: dict[str, bytes] = {}
 
 
-def stable_prefix(old: str, new: str) -> str:
-    n = min(len(old), len(new))
-    i = 0
-    while i < n and old[i] == new[i]:
-        i += 1
-    return old[:i].strip()
+def norm_text(text: str) -> str:
+    text = unicodedata.normalize("NFC", text).casefold()
+    text = "".join(" " if unicodedata.category(char).startswith("P") else char for char in text)
+    return " ".join(text.split())
+
+
+SHORT_REPLIES = {
+    "हाँ", "हां", "हा", "हूँ", "हूं", "जी", "ना", "नहीं",
+    "hi", "ok", "no", "हो", "होय", "હા", "ના", "ஆம்", "అవును",
+}
+
+
+def is_transcript_fragment(text: str) -> bool:
+    normalized = norm_text(text)
+    return normalized not in SHORT_REPLIES and sum(
+        char.isalnum() for char in normalized
+    ) <= 2
+
+
+SENTENCE_END = re.compile(r"[.!?।]+(?:\s+|$)")
+SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?।])\s+")
+
+
+def remove_repeated_sentences(text: str) -> str:
+    sentences = []
+    previous = None
+    for sentence in SENTENCE_BOUNDARY.split(text.strip()):
+        normalized = norm_text(sentence)
+        if normalized != previous:
+            sentences.append(sentence)
+        previous = normalized
+    return " ".join(sentences)
 
 
 async def health() -> JSONResponse:
@@ -703,6 +680,21 @@ async def health() -> JSONResponse:
 
 
 app.add_api_route("/health", health, methods=["GET"])
+
+
+async def maya_voice_ids() -> list[str]:
+    async with httpx.AsyncClient(timeout=2.0) as client:
+        response = await client.get(MAYA_HTTP + "/v1/voices")
+        response.raise_for_status()
+    return [voice["id"] for voice in response.json()["voices"] if voice["id"] != "plain"]
+
+
+@app.get("/v1/voices")
+async def voices() -> JSONResponse:
+    try:
+        return JSONResponse({"voices": [{"id": voice} for voice in await maya_voice_ids()]})
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return JSONResponse({"error": "voice list unavailable"}, status_code=503)
 
 
 async def ui() -> HTMLResponse:
@@ -721,7 +713,34 @@ class Converse:
         self.state = SessionState(sid=uuid.uuid4().hex[:12])
         self.history: list[dict[str, str]] = []
         self.asr_ws: Any = None
-        self.pending_tts: set[asyncio.Task] = set()
+        self.asr_task: asyncio.Task | None = None
+        self.turn_task: asyncio.Task | None = None
+        self.turn_lock = asyncio.Lock()
+        self.pending_speech = False
+        self.mic_voice_frames = 0
+        self.mic_quiet_frames = 0
+        self.mic_active = False
+        self.last_voice_at = 0.0
+        self.mic_onset_at = 0.0
+        self.asr_onset_at = 0.0
+        self.pause_reached = False
+        self.input_committed = False
+        self.new_input_pending = False
+        self.transcript_id = uuid.uuid4().hex
+        self.last_input: InputTurn | None = None
+        self.transcript_prefix = ""
+        self.asr_segment_open = False
+        self.decision_task: asyncio.Task | None = None
+        self.early_attempted = False
+        self.early_source: str | None = None
+        self.confirmed_turn: asyncio.Future[str] | None = None
+        self.reply_id: str | None = None
+        self.reply_audio_until = 0.0
+        self.reply_played = False
+        self.last_ui_len = 0
+        self.tts_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        self.tts_offset = 0
+        self.last_spoken_sentence: str | None = None
 
     async def send(self, obj: dict[str, Any]) -> None:
         try:
@@ -730,10 +749,18 @@ class Converse:
         except Exception:
             pass
 
-    async def send_audio(self, pcm: bytes, sample_rate: int, label: str) -> None:
-        await self.send({
+    async def send_reply(self, reply_id: str, obj: dict[str, Any]) -> None:
+        if reply_id == self.reply_id:
+            await self.send({**obj, "reply_id": reply_id, "transcript_id": self.transcript_id})
+
+    async def send_audio(self, reply_id: str, pcm: bytes, sample_rate: int) -> None:
+        if reply_id != self.reply_id:
+            return
+        self.reply_audio_until = max(time.monotonic() + 0.12, self.reply_audio_until)
+        self.reply_audio_until += len(pcm) / (2 * sample_rate)
+        await self.send_reply(reply_id, {
             "type": "tts.audio",
-            "label": label,
+            "label": "final",
             "sample_rate": sample_rate,
             "encoding": "pcm_s16le",
             "audio": base64.b64encode(pcm).decode(),
@@ -767,17 +794,38 @@ class Converse:
     async def handle_event(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
         if kind == "session.start":
+            if self.asr_ws is not None:
+                return
+            requested = str(event.get("voice") or DEFAULT_VOICE).strip().casefold()
+            if requested == "plain":
+                requested = DEFAULT_VOICE.casefold()
+            try:
+                voices_by_id = {voice.casefold(): voice for voice in await maya_voice_ids()}
+            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                await self.send({"type": "error", "message": "voice list unavailable"})
+                return
+            if requested not in voices_by_id:
+                await self.send({"type": "error", "message": "unknown voice ID"})
+                return
             self.state.language = str(event.get("language") or "hi")
-            self.state.voice = str(event.get("voice") or "plain")
+            self.state.voice = voices_by_id[requested]
             self.state.mode = str(event.get("mode") or "latency")
             await self.start_asr()
             return
         if kind == "input.commit":
             if self.asr_ws is not None:
+                async with self.turn_lock:
+                    await self.commit_on_pause()
                 await self.asr_ws.send(json.dumps({"type": "input.commit"}))
             return
         if kind == "tts.cancel" or kind == "barge_in":
-            await self.cancel_tts()
+            async with self.turn_lock:
+                if event.get("reply_id") in (None, self.reply_id):
+                    await self.stop_decision()
+                    await self.interrupt("client request")
+            return
+        if kind == "playback.done" and self.reply_id and event.get("reply_id") == self.reply_id:
+            self.reply_played = True
             return
         if kind == "session.stop":
             await self.send({"type": "session.stopped"})
@@ -790,6 +838,28 @@ class Converse:
             await self.send({"type": "error", "message": "session not started"})
             return
         await self.asr_ws.send(frame)
+        samples = array("h", frame)
+        if sum(sample * sample for sample in samples) >= len(samples) * (32768 * MIC_VOICE_RMS) ** 2:
+            now = time.monotonic()
+            self.mic_quiet_frames = 0
+            self.mic_voice_frames = min(self.mic_voice_frames + 1, 3)
+            if self.mic_voice_frames == 3:
+                self.last_voice_at = now
+            if self.mic_voice_frames == 3 and not self.mic_active:
+                self.mic_active = True
+                self.mic_onset_at = now - 0.04
+                if not self.input_committed:
+                    self.pause_reached = False
+        else:
+            self.mic_voice_frames = 0
+            if self.mic_active:
+                self.mic_quiet_frames += 1
+                if self.mic_quiet_frames == PAUSE_FRAMES:
+                    self.mic_active = False
+                    async with self.turn_lock:
+                        await self.commit_on_pause()
+                        if self.asr_segment_open:
+                            await self.asr_ws.send(json.dumps({"type": "input.commit"}))
 
     async def start_asr(self) -> None:
         if self.asr_ws is not None:
@@ -805,226 +875,361 @@ class Converse:
                 "mode": self.state.mode,
                 "vad": True,
             }))
-            self.state.listener_task = asyncio.create_task(gemma.decide(self.state.input_queue, self.on_action))
-            asyncio.create_task(self.asr_reader())
-            await self.send({"type": "session.ready", "session_id": self.state.sid, "sample_rate": 16000})
+            self.asr_task = asyncio.create_task(self.asr_reader())
+            await self.send({
+                "type": "session.ready", "session_id": self.state.sid,
+                "sample_rate": 16000, "voice": self.state.voice,
+            })
         except Exception as exc:
             await self.send({"type": "error", "message": f"asr_connect_failed: {exc}"})
 
     async def asr_reader(self) -> None:
         try:
             async for raw in self.asr_ws:
-                event = json.loads(raw)
-                kind = event.get("type")
-                if kind == "transcript.partial":
-                    text = str(event.get("text") or "")
-                    previous = self.state.last_partial
-                    stable = stable_prefix(previous, text) if previous else text
-                    self.state.last_partial = text
-                    if len(stable) > len(self.state.committed):
-                        self.state.committed = stable
-                        await self.feed_listener(stable, "partial")
-                        await self.feed_draft(stable)
-                    await self.send({"type": "asr.partial", "text": text, "stable": self.state.committed})
-                elif kind == "transcript.final":
-                    text = str(event.get("text") or "").strip()
-                    if text:
-                        self.state.committed = text
-                        await self.feed_listener(text, "final")
-                    await self.send({"type": "asr.final", "text": text})
-                    await self.finalize(text)
-                elif kind == "error":
-                    await self.send({"type": "error", "message": str(event.get("message") or "asr_error")})
+                async with self.turn_lock:
+                    await self.handle_asr_event(json.loads(raw))
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             log.exception("asr reader failed: %s", exc)
             await self.send({"type": "error", "message": f"asr_reader_failed: {exc}"})
 
-    async def feed_listener(self, text: str, phase: str) -> None:
-        if self.state.finalized or gemma.llm is None:
-            return
-        last_action = getattr(self.state, "last_action", "L")
-        state_text = (
-            f"STATE language={self.state.language} ack_sent={str(self.state.ack_sent).lower()} "
-            f"last_action={last_action} phase={phase}\nNEW_ASR: {text}"
-        )
-        await self.state.input_queue.put(gemma.tokenize(state_text))
-
-    async def start_draft(self, transcript: str, seed: str | None = None) -> asyncio.Task:
-        self.state.draft_started = True
-        self.state.draft_prefix = transcript
-        self.state.draft_queue = asyncio.Queue()
-        self.state.draft_task = asyncio.create_task(
-            gemma.respond_stream(
-                self.state.draft_queue,
-                self.on_draft,
-                self.state.language,
-                self.history,
-                seed,
-            )
-        )
-        await self.state.draft_queue.put(transcript)
-        await self.send({"type": "draft.start", "text": transcript})
-        return self.state.draft_task
-
-    async def on_draft(self, text: str) -> None:
-        self.state.draft_text = text
-        await self.send({"type": "response.draft", "text": text})
-
-    async def feed_draft(self, text: str) -> None:
-        if self.state.finalized or gemma.llm is None:
-            return
-        text = text.strip()
-        if not self.state.draft_started:
-            if len(text) >= DRAFT_MIN_CHARS and " " in text:
-                await self.start_draft(text)
-            return
-        if len(text) <= len(self.state.draft_prefix):
-            return
-        addition = text[len(self.state.draft_prefix):].strip()
-        if not addition:
-            return
-        self.state.draft_prefix = text
-        task = self.state.draft_task
-        if task is not None and not task.done():
-            await self.state.draft_queue.put("USER_ADDITION: " + addition)
-        else:
-            await self.start_draft(text, seed=self.state.draft_text or None)
-
-    async def finish_draft(self, transcript: str) -> str:
-        if not self.state.draft_started or gemma.llm is None:
-            return await gemma.respond(transcript, self.state.language, self.history)
-        task = self.state.draft_task
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        return await gemma.respond(
-            transcript,
-            self.state.language,
-            self.history,
-            seed=self.state.draft_text or None,
-        )
-
-    async def on_action(self, action: str) -> None:
-        self.state.last_action = action
-        await self.send({"type": "decision", "action": action})
-        if action == "A" and not self.state.ack_sent and not self.state.speaking:
-            self.state.ack_sent = True
-            await self.play_ack()
-
-    async def play_ack(self) -> None:
-        lang = self.state.language
-        if lang not in ack_cache:
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    r = await client.post(MAYA_HTTP + "/v1/audio/speech", json={
-                        "input": ACK_TEXT.get(lang, ACK_TEXT["hi"]),
-                        "language": lang,
-                        "voice": self.state.voice,
-                        "response_format": "pcm",
-                    })
-                    r.raise_for_status()
-                    ack_cache[lang] = r.content
-            except Exception as exc:
-                log.warning("ack generation failed: %s", exc)
-                await self.send({"type": "ack", "text": ACK_TEXT.get(lang, "हाँ")})
+    async def handle_asr_event(self, event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        text = str(event.get("text") or "").strip()
+        if kind in ("transcript.partial", "transcript.final") and is_transcript_fragment(text):
+            text = ""
+        if kind == "speech.started":
+            self.asr_onset_at = time.monotonic()
+            self.asr_segment_open = True
+            if self.input_committed:
+                self.input_committed = self.pause_reached = self.early_attempted = False
+                self.new_input_pending = True
+                self.transcript_prefix = self.state.last_partial = self.state.committed = ""
+            # Energy VAD can trigger on echo or noise. During a response, wait
+            # for ASR text before cancelling generation or clearing playback.
+            self.pending_speech = self.reply_id is not None
+            if not self.pending_speech:
+                await self.send({"type": "speech.started"})
+        elif kind == "transcript.partial":
+            if self.input_committed:
                 return
-        await self.send({"type": "ack", "text": ACK_TEXT.get(lang, "हाँ")})
-        await self.send_audio(ack_cache[lang], 24000, "ack")
+            stable = bool(event.get("is_stable"))
+            if self.pending_speech:
+                if not text or (not stable and len(text.split()) < 2):
+                    return
+                await self.confirm_speech()
+            if text:
+                await self.begin_input()
+                await self.on_transcript(self.combine_transcript(text), stable)
+        elif kind == "transcript.final":
+            self.asr_segment_open = False
+            was_pending = self.pending_speech
+            self.pending_speech = False
+            if self.input_committed or not text:
+                if self.input_committed and text and self.last_input is not None:
+                    text = self.combine_transcript(text)
+                    self.last_input.text = text
+                await self.send({"type": "asr.final", "text": text, "transcript_id": self.transcript_id})
+                return
+            if was_pending:
+                await self.confirm_speech()
+            await self.begin_input()
+            self.transcript_prefix = self.combine_transcript(text)
+            await self.on_transcript(self.transcript_prefix, is_stable=True, segment_final=True)
+        elif kind == "error":
+            message = str(event.get("message") or "asr_error")
+            if message != "input.commit requires buffered audio":
+                await self.send({"type": "error", "message": message})
 
-    async def finalize(self, transcript: str) -> None:
-        if self.state.finalized or not transcript:
+    def combine_transcript(self, text: str) -> str:
+        return f"{self.transcript_prefix} {text}".strip()
+
+    async def begin_input(self) -> None:
+        if not self.new_input_pending:
             return
-        self.state.finalized = True
-        if self.state.input_queue is not None and self.state.listener_task is not None:
-            await self.state.input_queue.put(None)
-        self.history.append({"role": "user", "content": transcript})
-        await self.send({"type": "response.start"})
-        answer = await self.finish_draft(transcript)
-        if not answer:
-            answer = await gemma.respond(transcript, self.state.language, self.history)
-        self.history.append({"role": "assistant", "content": answer})
-        await self.send({"type": "response.text", "text": answer})
-        if answer:
-            self.state.speaking = True
-            task = asyncio.create_task(self.speak(answer))
-            self.pending_tts.add(task)
-            task.add_done_callback(self.pending_tts.discard)
+        self.new_input_pending = False
+        previous = self.last_input
+        if previous is None:
+            return
+        onset = self.mic_onset_at if self.mic_onset_at > previous.ended_at else self.asr_onset_at
+        if 0 <= onset - previous.ended_at < CONTINUATION_GAP_SECONDS:
+            self.transcript_prefix = previous.text
+            if previous.history_start == len(self.history) - 2:
+                del self.history[-2:]
+            await self.send({"type": "input.continued", "transcript_id": self.transcript_id})
+            return
+
+        self.transcript_id = uuid.uuid4().hex
+        if previous.interrupted:
+            entry = [
+                {"role": "user", "content": previous.text},
+                {"role": "assistant", "content": INTERRUPTED_REPLY},
+            ]
+            if previous.history_start == len(self.history) - 2:
+                self.history[-2:] = entry
+            else:
+                self.history.extend(entry)
+            await self.send({
+                "type": "input.interrupted", "transcript_id": self.transcript_id,
+                "previous_reply_id": previous.reply_id,
+            })
+
+    async def commit_on_pause(self) -> None:
+        if not self.pause_reached:
+            self.pause_reached = True
+            await self.send({
+                "type": "input.pause", "text": self.state.last_partial,
+                "transcript_id": self.transcript_id,
+            })
+        text = self.state.last_partial
+        if not text or self.input_committed:
+            return
+        self.input_committed = True
+        await self.stop_decision()
+        turn = InputTurn(self.transcript_id, text, self.last_voice_at or time.monotonic())
+        self.last_input = turn
+        if self.early_source == norm_text(text) and self.confirmed_turn is not None:
+            turn.reply_id = self.reply_id
+            if not self.confirmed_turn.done():
+                self.confirmed_turn.set_result(text)
+            return
+        if self.reply_id is not None:
+            await self.interrupt("new mic turn")
+        self.start_reply(text)
+
+    async def confirm_speech(self) -> None:
+        self.pending_speech = False
+        if self.reply_id is not None:
+            await self.interrupt("speech confirmed by ASR")
+        await self.send({"type": "speech.started"})
+
+    async def on_transcript(self, text: str, is_stable: bool, *, segment_final: bool = False) -> None:
+        previous = self.state.last_partial
+        self.state.last_partial = text
+        self.state.committed = text if is_stable else ""
+        await self.send({
+            "type": "asr.final" if segment_final else "asr.partial",
+            "text": text, "stable": self.state.committed,
+            "transcript_id": self.transcript_id,
+        })
+        if self.pause_reached:
+            await self.commit_on_pause()
+            return
+        if self.early_source is not None and self.early_source != norm_text(text):
+            await self.interrupt("live transcript changed")
+        if (
+            not self.early_attempted and self.turn_task is None
+            and norm_text(previous) != norm_text(text)
+            and (self.decision_task is None or self.decision_task.done())
+        ):
+            self.decision_task = asyncio.create_task(self.decide_from_partials())
+
+    async def decide_from_partials(self) -> None:
+        while True:
+            await asyncio.sleep(DECISION_INTERVAL)
+            text = self.state.last_partial
+            request_id = "decision-" + uuid.uuid4().hex
             try:
-                await task
+                await self.send({"type": "decision.input", "text": text, "transcript_id": self.transcript_id})
+                speak = await gemma.should_speak(text, self.history, request_id)
             except asyncio.CancelledError:
-                pass
-            except Exception as exc:
-                log.exception("tts failed: %s", exc)
-        self.state.speaking = False
-        await self.send({"type": "response.done"})
-        self.reset_turn()
+                await gemma.abort(request_id)
+                raise
+            except Exception:
+                log.exception("live speech decision failed")
+                return
+            async with self.turn_lock:
+                if norm_text(text) != norm_text(self.state.last_partial):
+                    continue
+                await self.send({
+                    "type": "decision", "action": "SPEAK" if speak else "WAIT",
+                    "transcript_id": self.transcript_id,
+                })
+                if speak:
+                    self.early_attempted = True
+                    self.start_reply(text, early=True)
+                return
 
-    def reset_turn(self) -> None:
-        self.state.committed = ""
-        self.state.last_partial = ""
-        self.state.ack_sent = False
-        self.state.finalized = False
-        if self.state.draft_task is not None and not self.state.draft_task.done():
-            self.state.draft_task.cancel()
-        self.state.draft_started = False
-        self.state.draft_prefix = ""
-        self.state.draft_text = ""
-        self.state.draft_queue = asyncio.Queue()
-        if self.state.listener_task is not None and not self.state.listener_task.done():
-            self.state.listener_task.cancel()
-        self.state.listener_task = asyncio.create_task(gemma.decide(self.state.input_queue, self.on_action))
+    async def stop_decision(self) -> None:
+        if self.decision_task is not None:
+            self.decision_task.cancel()
+            await asyncio.gather(self.decision_task, return_exceptions=True)
+            self.decision_task = None
 
-    async def speak(self, text: str) -> None:
-        cancel = asyncio.Event()
-        self.state.tts_cancel = cancel
+    def start_reply(self, transcript: str, *, early: bool = False) -> None:
+        reply_id = uuid.uuid4().hex
+        self.reply_id = reply_id
+        self.reply_audio_until = 0.0
+        self.reply_played = False
+        if not early and self.last_input is not None:
+            self.last_input.reply_id = reply_id
+        self.early_source = norm_text(transcript) if early else None
+        self.confirmed_turn = asyncio.get_running_loop().create_future() if early else None
+        self.last_ui_len = self.tts_offset = 0
+        self.last_spoken_sentence = None
+        self.tts_queue = asyncio.Queue()
+        self.turn_task = asyncio.create_task(self.run_turn(reply_id, transcript, self.confirmed_turn))
+
+    async def run_turn(
+        self, reply_id: str, transcript: str, confirmation: asyncio.Future[str] | None
+    ) -> None:
+        speech = asyncio.create_task(self.play_speech(reply_id))
         try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                async with client.stream("POST", MAYA_HTTP + "/v1/audio/speech", json={
-                    "input": text,
-                    "language": self.state.language,
-                    "voice": self.state.voice,
-                    "response_format": "pcm",
-                    "normalize": True,
-                }) as response:
-                    response.raise_for_status()
-                    await self.send({"type": "tts.start", "sample_rate": 24000})
-                    async for chunk in response.aiter_bytes():
-                        if cancel.is_set():
-                            break
-                        for i in range(0, len(chunk), 4800):
-                            await self.send_audio(chunk[i:i + 4800], 24000, "final")
-                    await self.send({"type": "tts.end", "reason": "cancelled" if cancel.is_set() else "done"})
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log.warning("tts stream failed: %s", exc)
-            await self.send({"type": "error", "message": f"tts_failed: {exc}"})
-        finally:
-            self.state.tts_cancel = None
+            await self.send_reply(reply_id, {
+                "type": "response.start", "early": confirmation is not None, "text": transcript,
+            })
 
-    async def cancel_tts(self) -> None:
-        cancel = self.state.tts_cancel
-        if cancel is not None:
-            cancel.set()
-        for task in list(self.pending_tts):
+            async def on_text(text: str) -> None:
+                await self.on_final_text(reply_id, text)
+
+            answer = await gemma.respond_stream(
+                transcript, on_text, self.state.language, self.history, request_id=reply_id,
+            )
+            if not answer and confirmation is not None:
+                transcript = await confirmation
+                answer = await gemma.respond_stream(
+                    transcript, on_text, self.state.language, self.history, request_id=reply_id,
+                )
+            self.queue_speech(answer, final=True)
+            self.tts_queue.put_nowait(None)
+            answer = remove_repeated_sentences(answer)
+            if answer:
+                await self.send_reply(reply_id, {"type": "response.text", "text": answer})
+            await speech
+            if confirmation is not None:
+                transcript = await confirmation
+            if answer:
+                if self.last_input is not None and self.last_input.reply_id == reply_id:
+                    self.last_input.history_start = len(self.history)
+                self.history.extend((
+                    {"role": "user", "content": transcript},
+                    {"role": "assistant", "content": answer},
+                ))
+        except asyncio.CancelledError:
+            await gemma.abort(reply_id)
+            raise
+        except Exception:
+            log.exception("turn failed")
+            await self.send({"type": "error", "message": "response_failed"})
+        finally:
+            if not speech.done():
+                speech.cancel()
+                await asyncio.gather(speech, return_exceptions=True)
+            await self.send_reply(reply_id, {"type": "response.done"})
+            self.turn_task = None
+            self.early_source = None
+            self.confirmed_turn = None
+
+    async def on_final_text(self, reply_id: str, text: str) -> None:
+        if reply_id != self.reply_id:
+            return
+        self.queue_speech(text)
+        if len(text) - self.last_ui_len >= 16 or text.endswith((".", "!", "?", "।")):
+            self.last_ui_len = len(text)
+            await self.send_reply(reply_id, {"type": "response.partial", "text": text})
+
+    def queue_speech(self, text: str, final: bool = False) -> None:
+        tail = text[self.tts_offset:]
+        cut = len(tail) if final else max(
+            (match.end() for match in SENTENCE_END.finditer(tail)), default=0
+        )
+        if not cut:
+            return
+        self.tts_offset += cut
+        pieces = []
+        for sentence in SENTENCE_BOUNDARY.split(tail[:cut].strip()):
+            normalized = norm_text(sentence)
+            if normalized and normalized != self.last_spoken_sentence:
+                pieces.append(sentence)
+                self.last_spoken_sentence = normalized
+        if pieces:
+            self.tts_queue.put_nowait(" ".join(pieces))
+
+    async def play_speech(self, reply_id: str) -> None:
+        started = False
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            while (piece := await self.tts_queue.get()) is not None:
+                # Batch sentences that are already ready without waiting for more.
+                finished = False
+                while not self.tts_queue.empty():
+                    queued = self.tts_queue.get_nowait()
+                    if queued is None:
+                        finished = True
+                        break
+                    piece += " " + queued
+                if reply_id != self.reply_id:
+                    return
+                await self.speak_answer(client, reply_id, piece, announce=not started)
+                started = True
+                if finished:
+                    break
+        if started:
+            await self.send_reply(reply_id, {"type": "tts.end", "reason": "done"})
+
+    async def speak_answer(
+        self, client: httpx.AsyncClient, reply_id: str, answer: str, announce: bool
+    ) -> None:
+        async with client.stream(
+            "POST",
+            MAYA_HTTP + "/v1/audio/speech",
+            json={
+                "input": answer,
+                "language": self.state.language,
+                "voice": self.state.voice,
+                "response_format": "pcm",
+                "normalize": True,
+            },
+        ) as response:
+            response.raise_for_status()
+            if announce:
+                await self.send_reply(reply_id, {"type": "tts.start", "sample_rate": 24000})
+            await self.stream_tts_audio(reply_id, response)
+
+    async def stream_tts_audio(self, reply_id: str, response: httpx.Response) -> None:
+        pending = b""
+        async for chunk in response.aiter_bytes():
+            data = pending + chunk
+            end = len(data) - len(data) % 2
+            for offset in range(0, end, 4800):
+                await self.send_audio(reply_id, data[offset:min(offset + 4800, end)], 24000)
+            pending = data[end:]
+
+    async def interrupt(self, reason: str, *, notify: bool = True) -> None:
+        reply_id, self.reply_id = self.reply_id, None
+        task = self.turn_task
+        if (
+            reply_id is not None and self.last_input is not None and self.last_input.reply_id == reply_id
+            and not self.reply_played
+            and ((task is not None and not task.done()) or self.reply_audio_until > time.monotonic())
+        ):
+            self.last_input.interrupted = True
+        if task is not None and not task.done():
             task.cancel()
-        await self.send({"type": "tts.cancelled"})
+        if notify and reply_id is not None:
+            await self.send({
+                "type": "tts.cancelled", "reason": reason, "reply_id": reply_id,
+                "transcript_id": self.transcript_id,
+            })
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        self.turn_task = None
+        self.early_source = None
+        self.confirmed_turn = None
+        if reply_id is not None:
+            log.info("reply interrupted: %s", reason)
 
     async def cleanup(self) -> None:
+        if self.asr_task is not None:
+            self.asr_task.cancel()
+            await asyncio.gather(self.asr_task, return_exceptions=True)
+        await self.stop_decision()
+        await self.interrupt("cleanup", notify=False)
         if self.asr_ws is not None:
             try:
                 await self.asr_ws.close()
             except Exception:
                 pass
-        await self.cancel_tts()
-        if self.state.draft_task is not None and not self.state.draft_task.done():
-            self.state.draft_task.cancel()
-        if self.state.listener_task is not None and not self.state.listener_task.done():
-            self.state.listener_task.cancel()
-
 
 @app.websocket("/ws/converse")
 async def converse(ws: WebSocket) -> None:

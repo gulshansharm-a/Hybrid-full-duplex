@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     vad_model_path: Path | None = None
     vad_model_sha256: str | None = None
     vad_speech_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    vad_speech_end_ms: int = Field(default=600, ge=20, multiple_of=20)
     vad_max_streams: int = Field(default=128, ge=1, le=100_000)
     vad_cpu_workers: int = Field(default=2, ge=1, le=128)
     vad_pending_capacity: int = Field(default=128, ge=1, le=100_000)
