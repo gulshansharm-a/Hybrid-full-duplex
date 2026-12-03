@@ -1,5 +1,7 @@
 # VANI-FD
 
+For the current runtime behavior and next steps, see [Full-duplex progress and Moshi roadmap](FULL_DUPLEX.md).
+
 **Full-duplex Hindi/Hinglish voice agent — bote hi early LLM draft, naye words par extension, aur Maya voice mein jawab.**
 
 `Mic PCM16 → WebSocket/Cloudflare → FastAPI orchestrator → IndicConformer ASR → stable partial → Gemma/vLLM draft + USER_ADDITION → final answer → Maya2 PCM TTS → browser audio with echo-gate/barge-in`
