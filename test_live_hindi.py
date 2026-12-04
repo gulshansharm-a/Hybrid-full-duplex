@@ -12,9 +12,10 @@ import websockets
 async def main() -> None:
     maya = os.getenv("MAYA_HTTP", "http://127.0.0.1:8080")
     uri = os.getenv("VANI_WS", "ws://127.0.0.1:9000/ws/converse")
+    text = os.getenv("VANI_TEXT", "नमस्ते, आप कैसे हैं?")
     async with httpx.AsyncClient(timeout=60) as client:
         speech = await client.post(f"{maya}/v1/audio/speech", json={
-            "input": "नमस्ते, आप कैसे हैं?", "language": "hi",
+            "input": text, "language": "hi",
             "voice": "Ahana", "response_format": "pcm",
         })
         speech.raise_for_status()
@@ -40,6 +41,7 @@ async def main() -> None:
         saw_final = False
         final_revision = None
         reply_id = None
+        reply_text = None
         audio_replies = set()
         asr_revisions = set()
         model_revisions = set()
@@ -48,7 +50,7 @@ async def main() -> None:
         try:
             async with asyncio.timeout(90):
                 while not (saw_final and live_contexts and applied
-                           and reply_id in audio_replies):
+                           and reply_id in audio_replies and reply_text is not None):
                     event = json.loads(await ws.recv())
                     match event["type"]:
                         case "error":
@@ -70,8 +72,11 @@ async def main() -> None:
                             if event["status"] == "applied":
                                 applied.append(event["action"])
                             print(f"Revision {event['revision']}: {event['action']} ({event['status']})", flush=True)
-                        case "response.start" if event.get("action") == "REPLY":
+                        case "response.start" if event.get("action") in ("REPLY", "INTERRUPT"):
                             reply_id = event["reply_id"]
+                        case "response.text":
+                            reply_text = event.get("text", "")
+                            print(f"Reply ({len(reply_text)} chars): {reply_text}", flush=True)
                         case "tts.audio" if event.get("label") == "final" and event.get("audio"):
                             audio_replies.add(event["reply_id"])
         finally:
@@ -79,7 +84,7 @@ async def main() -> None:
             await asyncio.gather(producer, return_exceptions=True)
     print(f"Live Hindi smoke passed: {len(asr_revisions)} ASR revisions, "
           f"{len(model_revisions)} Gemma decisions, {len(live_contexts)} live contexts, "
-          f"actions {applied}, Gemma reply, matching Maya audio.")
+          f"actions {applied}, reply {reply_text!r}, matching Maya audio.")
 
 
 if __name__ == "__main__":

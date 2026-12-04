@@ -1,5 +1,6 @@
 import asyncio
 import time
+import types
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -181,12 +182,12 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["revision"] for item in results if item["status"] == "applied"], [3])
         self.assertEqual(next(item["status"] for item in results if item["revision"] == 1), "superseded")
 
-    async def test_reply_can_start_on_partial_without_discarding_following_words(self):
+    async def test_interrupt_can_start_on_partial_without_discarding_following_words(self):
         with patch.object(main.gemma, "decide", side_effect=["REPLY", "WAIT", "WAIT"]) as decide:
             await self.asr("speech.started")
             await self.asr("transcript.partial", "हेलो कैसे हो")
             await self.settle()
-            self.start_reply.assert_called_once_with("हेलो कैसे हो", action="REPLY")
+            self.start_reply.assert_called_once_with("हेलो कैसे हो", action="INTERRUPT")
             self.assertFalse(self.session.input_committed)
             await self.asr("transcript.partial", "हेलो कैसे हो और सब ठीक")
             await self.settle()
@@ -261,6 +262,46 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spoken, ["अच्छा, समझ गया।"])
         self.assertEqual(generate.await_args.kwargs["max_tokens"], 36)
 
+    async def test_acknowledgment_audio_survives_following_wait(self):
+        self.session.start_reply = types.MethodType(main.Converse.start_reply, self.session)
+        spoken = []
+
+        async def respond(*_args, **_kwargs):
+            await _args[1]("हाँ जी।")
+            return "हाँ जी।"
+
+        async def play(_reply_id):
+            while (piece := await self.session.tts_queue.get()) is not None:
+                spoken.append(piece)
+            self.session.reply_played = True
+
+        with patch.object(main.gemma, "decide", side_effect=["ACKNOWLEDGE", "WAIT"]), patch.object(
+            main.gemma, "respond_stream", side_effect=respond,
+        ), patch.object(self.session, "play_speech", side_effect=play):
+            await self.asr("speech.started")
+            await self.asr("transcript.partial", "मैं बताता हूँ")
+            await self.settle()
+            await asyncio.sleep(0)
+            await self.asr("transcript.partial", "मैं बताता हूँ पूरी बात")
+            await self.settle()
+            if self.session.turn_task:
+                await self.session.turn_task
+        self.assertEqual(spoken, ["हाँ जी।"])
+        self.assertEqual(self.session.last_action, "ACKNOWLEDGE")
+
+    async def test_empty_acknowledgment_generation_still_speaks(self):
+        spoken = []
+
+        async def play(_reply_id):
+            while (piece := await self.session.tts_queue.get()) is not None:
+                spoken.append(piece)
+
+        with patch.object(main.gemma, "respond_stream", return_value=""), patch.object(
+            self.session, "play_speech", side_effect=play,
+        ):
+            await self.session.run_turn("ack-id", "मेरी बात", "ACKNOWLEDGE", self.session.conversation_state())
+        self.assertEqual(spoken, ["हाँ जी।"])
+
     async def test_noise_after_early_reply_keeps_last_stage(self):
         with patch.object(main.gemma, "decide", side_effect=["REPLY", "WAIT"]) as decide:
             await self.asr("speech.started")
@@ -274,7 +315,7 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
             await self.asr("transcript.final", "मुझे दिल्ली जाना है हम्म")
             await self.settle()
         self.assertEqual(decide.await_count, 1)
-        self.assertEqual(self.session.last_action, "REPLY")
+        self.assertEqual(self.session.last_action, "INTERRUPT")
         self.assertTrue(self.session.input_committed)
 
     async def test_meaningful_continuation_after_early_reply_still_decides(self):
@@ -290,6 +331,67 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
             await self.asr("transcript.final", "मुझे दिल्ली जाना है और वहाँ काम है")
             await self.settle()
         self.assertEqual(decide.await_count, 2)
+
+    async def test_mic_pause_without_transcript_prompts_after_200ms(self):
+        self.session.asr_ws = AsyncMock()
+        self.session.mic_active = True
+        self.session.mic_voice_frames = 3
+        frame = b"\x00" * 640
+        for _ in range(main.NO_TEXT_PROMPT_FRAMES):
+            await self.session.handle_audio(frame)
+        self.start_reply.assert_called_once()
+        args, kwargs = self.start_reply.call_args
+        self.assertEqual(args, ("",))
+        self.assertEqual(kwargs["action"], "ACKNOWLEDGE")
+        self.assertIn(kwargs["preset"], main.NO_TEXT_PROMPTS_HI)
+        self.assertEqual(self.session.last_action, "ACKNOWLEDGE")
+
+    async def test_no_transcript_prompt_is_rate_limited(self):
+        self.session.maybe_prompt_no_text()
+        self.start_reply.assert_called_once()
+        self.session.maybe_prompt_no_text()
+        self.start_reply.assert_called_once()
+
+    async def test_preset_prompt_speaks_without_llm(self):
+        self.session.start_reply = types.MethodType(main.Converse.start_reply, self.session)
+        spoken = []
+
+        async def play(_reply_id):
+            while (piece := await self.session.tts_queue.get()) is not None:
+                spoken.append(piece)
+
+        with patch.object(main.gemma, "respond_stream") as respond, patch.object(
+            self.session, "play_speech", side_effect=play,
+        ):
+            self.session.start_reply("", action="ACKNOWLEDGE", preset="हाँ जी, बोलिए?")
+            await self.session.turn_task
+        respond.assert_not_called()
+        self.assertEqual(spoken, ["हाँ जी, बोलिए?"])
+
+    async def test_wait_fallback_forces_reply_on_finalized_turn(self):
+        with patch.object(main.gemma, "decide", return_value="WAIT"):
+            await self.asr("speech.started")
+            await self.asr("transcript.partial", "मुझे दिल्ली जाना है")
+            await self.settle()
+            await self.asr("transcript.final", "मुझे दिल्ली जाना है")
+            await self.settle()
+        self.assertEqual(self.session.last_action, "WAIT")
+        self.assertIsNotNone(self.session.wait_fallback)
+        await self.session.apply_wait_fallback()
+        await self.settle()
+        self.start_reply.assert_called_once_with("मुझे दिल्ली जाना है", action="REPLY")
+
+    async def test_wait_fallback_forces_interrupt_while_user_keeps_speaking(self):
+        with patch.object(main.gemma, "decide", return_value="WAIT"):
+            await self.asr("speech.started")
+            await self.asr("transcript.partial", "मैं आपको एक लंबी बात बताता हूँ")
+            await self.settle()
+        self.assertEqual(self.session.last_action, "WAIT")
+        self.assertIsNotNone(self.session.wait_fallback)
+        await self.session.apply_wait_fallback()
+        await self.settle()
+        self.start_reply.assert_called_once_with("मैं आपको एक लंबी बात बताता हूँ", action="INTERRUPT")
+        self.assertTrue(self.session.interjected)
 
     async def test_long_continuous_turn_triggers_interrupt(self):
         with patch.object(main, "INTERRUPT_AFTER_SECONDS", 0.0), patch.object(
