@@ -1,4 +1,29 @@
-# VANI-FD: full-duplex progress and Moshi roadmap
+# VANI-FD: conversation controller and Moshi roadmap
+
+## Current controller
+
+The microphone stays open through assistant playback. Gemma chooses one action from a constrained token set; the orchestrator applies it against the same transcript revision and reply ID. Silence gives the controller new evidence, but is not an automatic reply trigger.
+
+| Action | What happens |
+| --- | --- |
+| `WAIT` | The user's current thought is incomplete, unclear, or still forming. If ASR closes an incomplete segment, a nearby continuation can extend it. |
+| `REPLY` | The current turn is complete enough and replying now is useful or expected, including on a clear ASR partial before the final. |
+| `ACKNOWLEDGE` | The user still holds the floor and a brief natural backchannel helps. Gemma generates and Maya speaks it without answering the turn or committing the user's input. Available again after a short cooldown. |
+| `KEEP_SAYING` | The assistant is already speaking and the user's words are only a backchannel, echo, or non-essential comment. Current TTS audio continues; new words trigger a fresh decision. |
+| `STOP` | The user meaningfully interrupts the assistant to take the floor. Cancel generation and clear browser playback, then keep listening and reassess. |
+| `INTERRUPT` | The user is clearly on a wrong or harmful track and an immediate short correction matters. The assistant speaks over the user while their transcript keeps updating. |
+
+The codes are always exposed from the same constrained set, but availability depends on state: while the assistant is active Gemma chooses among `WAIT`, `KEEP_SAYING`, and `STOP`; while only the user speaks it chooses among `WAIT`, `REPLY`, `ACKNOWLEDGE`, and `INTERRUPT`; with neither speaking it chooses `WAIT` or `REPLY`. An already-answered turn still allows `STOP` and `KEEP_SAYING` so the user can interrupt playback without being re-answered. `ACKNOWLEDGE` is limited to one backchannel per user turn, with a 4 s cooldown across turns. `INTERRUPT` is not only for wrong or harmful content: when `current_turn.long_user_turn` is true (roughly 14 s of continuous speech without an endpoint) and the user keeps waiting or drifting, the controller may produce one short refocusing interjection.
+
+Each decision receives a live snapshot: language, transcript revision, recent final segments, speech and pause state, recent action, and the first time the orchestrator observed each recent word. These are ASR observation times, not forced-aligned acoustic word timestamps. The snapshot also includes assistant activity, current TTS segment and playback position in seconds. The browser sends reply-scoped `playback.progress` every 200 ms during audio and `playback.done` when drained. Other clients fall back to an estimate from delivered audio duration. Gemma receives event-driven text snapshots, not raw audio.
+
+Gemma receives bounded JSON with `current_time_ms`, `state`, a time-sorted `timeline`, and `current_turn`. User phrases and assistant audio share session-relative `start_ms`/`end_ms` intervals and a `turn_id`. User phrase boundaries are mic/ASR estimates; the ASR service does not provide word alignment. AI intervals come from browser playback reports, carry the action, and mark partial playback with `audio_complete: false`. Queued audio is not recorded as played. The controller trims older events to stay within the model’s token budget.
+
+The snapshot includes current session time, the last recognized word and its estimated end time, time since that word, mic activity, browser playback state, overlap, and playback position. Changed ASR partials and finals, mic activity transitions, and browser playback start/stop can trigger fresh decisions even if the transcript is unchanged. The UI shows the exact JSON snapshot being queued for Gemma, plus the currently available action codes. Trivial 1–3 character ASR churn without a new word is skipped, and at most one Gemma decision runs at a time: while it runs, only the newest revision is kept pending, so intermediate revisions coalesce instead of flooding vLLM. Non-urgent transcript decisions are also spaced at least 0.8 s apart during continuous speech, capping the model at roughly one call per second. Finals, pauses, endpoint rechecks, and playback edges bypass both the trivial filter and the spacing. A completed decision is applied to its turn even if newer words arrived, unless those words replaced it or it grew by more than a short phrase and would start speech; then the pending newer revision decides. The event stream shows applied, superseded, observed, timeout, and live-input events. Gemma can reply on a clear partial without closing the ASR segment; a matching final does not start a duplicate reply. Once a reply has started for a turn, trailing fillers or noise words that add no meaningful word are ignored: they cannot drag the turn back to `WAIT`, trigger `STOP`, or start a second reply, and a noisy final simply commits the turn. A `WAIT` on an already-answered turn is observed without changing the displayed stage, while the playback recheck still guards a genuine continuation. When a pending turn is quiet, silence milestones at about 0.8, 1.6, 3, and 5 seconds supply fresh clock values and a strong prompt hint to answer rather than keep waiting. **Done speaking** explicitly signals an endpoint.
+
+Run deterministic controller tests with `venvs/orchestrator/bin/python -m unittest -v test_turn_controller`. These validate the action handling with a simulated model; they do not measure Gemma’s turn-taking quality or audible latency.
+
+## Previous WAIT/SPEAK implementation
 
 VANI-FD keeps the microphone open while the assistant generates and plays speech. It can start a reply from a live transcript before ASR emits a final, and it can stop a stale reply when the user continues or interrupts. The current system is a streaming cascade: **IndicConformer ASR → Gemma on vLLM → Maya 2 Native → browser playback**. The browser and orchestrator coordinate overlap; Gemma itself receives text snapshots, not continuous audio.
 

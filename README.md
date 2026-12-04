@@ -1,6 +1,20 @@
 # VANI-FD
 
-For the current runtime behavior and next steps, see [Full-duplex progress and Moshi roadmap](FULL_DUPLEX.md).
+For the current six-action runtime behavior, see [the conversation controller](FULL_DUPLEX.md#current-controller). The earlier early-draft and WAIT/SPEAK descriptions below are historical.
+
+### Run a fresh checkout locally
+
+Install `uv`, Git, FFmpeg and a compatible NVIDIA driver. Put an approved Hugging Face read token for `ai4bharat/indic-conformer-600m-multilingual` in a private file and set `HF_TOKEN_FILE` to its path (or use `.secrets/hf_token` with mode `600`). From the checkout:
+
+```bash
+bash bootstrap.sh
+```
+
+The bootstrap installs separate environments for vLLM, Maya and ASR. It downloads Gemma, Maya, the Mimi audio codec, the ECAPA speaker encoder and the pinned IndicConformer snapshot. For a CUDA 12 host that needs the NVIDIA CUDA 12.9 build of vLLM on Linux x86-64, run bootstrap with `UV_TORCH_BACKEND=cu129` and `VLLM_PACKAGE='vllm @ https://github.com/vllm-project/vllm/releases/download/v0.31.0/vllm-0.31.0%2Bcu129-cp38-abi3-manylinux_2_28_x86_64.whl'`.
+
+Start `bash start_asr.sh` and `bash start_maya.sh` in separate terminals. Set `AGENT_API_KEY` to your local agent password (distinct from your Hugging Face token), then run `bash start_orchestrator.sh` and open <http://127.0.0.1:9000/>. Headphones help distinguish real overlapping speech from speaker echo.
+
+With the three services running and `AGENT_API_KEY` set, run `venvs/orchestrator/bin/python test_live_hindi.py` to check the complete Hindi audio → ASR → Gemma → Maya path.
 
 **Full-duplex Hindi/Hinglish voice agent — bote hi early LLM draft, naye words par extension, aur Maya voice mein jawab.**
 
