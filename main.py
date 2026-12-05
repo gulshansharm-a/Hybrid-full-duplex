@@ -20,6 +20,9 @@ import websockets
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from audio_frontend import APM_PATH, PACKET_BYTES, RNNOISE_PATH, DuplexAudio
+from voice_reference import reference_wav
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("voice-agent")
 
@@ -44,14 +47,23 @@ Example: अरे भाई, [laughs] ये तो मज़ेदार थ�
 
 DECISION_TIMEOUT_SECONDS = 5.0
 DECISION_MIN_INTERVAL_SECONDS = 0.8
-INTERRUPT_AFTER_SECONDS = 14.0
+INTERRUPT_AFTER_SECONDS = float(os.getenv("VANI_INTERRUPT_AFTER_SECONDS", "9"))
+ACK_AFTER_SECONDS = float(os.getenv("VANI_ACK_AFTER_SECONDS", "2.2"))
 ACK_COOLDOWN_SECONDS = 4.0
 PAUSE_FRAMES = 25  # 500 ms in the native 20 ms PCM stream.
-SILENCE_RECHECK_SECONDS = (0.8, 1.6, 3.0, 5.0)
+SILENCE_RECHECK_SECONDS = (0.35,)
 CONTINUATION_SECONDS = 4.0
 MIC_VOICE_RMS = float(os.getenv("MIC_VOICE_RMS", "0.009"))
+PLAYBACK_MIC_VOICE_RMS = float(os.getenv("VANI_PLAYBACK_MIC_RMS", "0.014"))
+PLAYBACK_VAD_THRESHOLD = float(os.getenv("VANI_PLAYBACK_VAD_THRESHOLD", "0.65"))
+AUDIO_DEBUG = os.getenv("VANI_AUDIO_DEBUG") == "1"
+LIVE_CUES = {
+    "hi": ("जी, मैं सुन रहा हूँ।", "एक पल, क्या आप मुख्य बात बता सकते हैं?"),
+    "en": ("Mm-hm, I'm listening.", "One moment—what's the main point you'd like me to help with?"),
+}
 INTERRUPTED_REPLY = "[The previous assistant reply was interrupted before playback finished.]"
 FINAL_MAX_TOKENS = int(os.getenv("FINAL_MAX_TOKENS", "192"))
+DECISION_BUSY_RETRY_SECONDS = 0.15
 
 WEB_UI = r"""<!doctype html>
 <html lang="en">
@@ -134,6 +146,7 @@ button.danger{background:#2a1519;border-color:#5c2b33;color:#ffb3b3}
 <div><label for="ambienceVolume">Background volume · <span id="ambiencePercent">0%</span></label><input id="ambienceVolume" type="range" min="0" max="100" value="0"></div>
 </div>
 <audio id="ambience" loop preload="none"></audio>
+<label for="audioMode">Echo and noise processing</label><select id="audioMode"><option value="auto">Browser (AEC3 fallback)</option><option value="aec3">Reference AEC3 · speaker / noisy room</option></select>
 <div class="btns">
 <button id="start" class="primary">Start mic</button>
 <button id="doneSpeaking" disabled>Done speaking</button>
@@ -176,7 +189,8 @@ button.danger{background:#2a1519;border-color:#5c2b33;color:#ffb3b3}
 <script>
 const $ = id => document.getElementById(id);
 const logBox = $('logs');
-let ws = null, micCtx = null, playCtx = null, stream = null, source = null, processor = null, sink = null;
+let ws = null, playCtx = null, stream = null, source = null, processor = null;
+let speakerMix = null, ambienceGain = null;
 let micOn = false, busy = false, sessionReady = false, frames = 0, speechStart = 0;
 let firstPartial = false, audioChunks = 0, audioRow = null;
 const PLAYBACK_BUFFER_SECONDS = 0.12;
@@ -189,7 +203,7 @@ const ambience = $('ambience');
 let ambienceFileUrl = null;
 let serverAmbience = false;
 function playAmbience(){
-  if (ambience.getAttribute('src') && ambience.volume > 0) {
+  if (ambience.getAttribute('src') && Number($('ambienceVolume').value) > 0) {
     ambience.play().catch(() => {
       if (busy && ambience.error) logEvent('error', 'Background audio could not play', '');
     });
@@ -202,7 +216,7 @@ function stopAmbience(){
 function setAmbienceVolume(){
   const value = Number($('ambienceVolume').value);
   $('ambiencePercent').textContent = value + '%';
-  ambience.volume = value / 100;
+  if (ambienceGain) ambienceGain.gain.value = value / 100;
   localStorage.setItem('vaniAmbienceVolume', String(value));
   if (!value) ambience.pause();
   else if (busy) playAmbience();
@@ -311,7 +325,7 @@ function scheduleAudio(buffer){
     reportPlaybackProgress(true);
     reportPlaybackDone();
   };
-  src.connect(playCtx.destination);
+  src.connect(speakerMix);
   src.start(nextAudioAt);
   if (startsRun) setTimeout(() => {
     if (activeSources.has(src)) reportPlaybackProgress(true);
@@ -328,58 +342,65 @@ function decodePcm(b64, sampleRate){
   return buf;
 }
 async function startMic(){
-  if (micOn) return;
   const AudioCtor = window.AudioContext || window.webkitAudioContext;
-  playCtx = playCtx || new AudioCtor();
+  playCtx = playCtx || new AudioCtor({sampleRate:48000, latencyHint:'interactive'});
+  if (playCtx.sampleRate !== 48000 || !playCtx.audioWorklet) throw new Error('48 kHz AudioWorklet required');
   await playCtx.resume();
-  try { micCtx = new AudioCtor({sampleRate:16000}); } catch (e) { micCtx = new AudioCtor(); }
-  await micCtx.resume();
-  stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
-  source = micCtx.createMediaStreamSource(stream);
-  processor = micCtx.createScriptProcessor(1024, 1, 1);
-  sink = micCtx.createGain(); sink.gain.value = 0;
-  const samplesPerOutput = micCtx.sampleRate / 16000;
-  let sampleSum = 0, sampleWeight = 0, frameOffset = 0;
-  let frame = new Int16Array(320);
-  processor.onaudioprocess = e => {
-    const data = e.inputBuffer.getChannelData(0);
-    let sum = 0;
-    for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
-    const rms = Math.sqrt(sum / data.length);
-    $('level').style.width = Math.min(100, Math.round(rms * 900)) + '%';
+  if (!speakerMix) {
+    await playCtx.audioWorklet.addModule('/audio_worklet.js');
+    speakerMix = playCtx.createGain();
+    speakerMix.channelCount = 1; speakerMix.channelCountMode = 'explicit';
+    speakerMix.connect(playCtx.destination);
+    ambienceGain = playCtx.createGain();
+    playCtx.createMediaElementSource(ambience).connect(ambienceGain).connect(speakerMix);
+    setAmbienceVolume();
+  }
+  const config = await fetch('/audio/config', {cache:'no-store'}).then(r => r.json());
+  const open = enabled => navigator.mediaDevices.getUserMedia({audio:{channelCount:1,
+    echoCancellation:enabled, noiseSuppression:enabled, autoGainControl:false}});
+  let mode = $('audioMode').value === 'aec3' ? 'aec3' : 'native';
+  if (mode === 'aec3' && !config.aec3) throw new Error('Server reference AEC3 is unavailable');
+  stream = await open(mode === 'native');
+  let settings = stream.getAudioTracks()[0].getSettings();
+  if (mode === 'native' && (settings.echoCancellation === false || settings.noiseSuppression === false ||
+      !navigator.mediaDevices.getSupportedConstraints().echoCancellation ||
+      !navigator.mediaDevices.getSupportedConstraints().noiseSuppression) && config.aec3) {
+    stream.getTracks().forEach(t => t.stop());
+    stream = await open(false);
+    settings = stream.getAudioTracks()[0].getSettings();
+    mode = 'aec3';
+  }
+  if (mode === 'aec3' && (settings.echoCancellation === true || settings.noiseSuppression === true)) {
+    throw new Error('Browser would not disable its DSP for reference AEC3');
+  }
+  const delay = Math.min(300, Math.max(0, Math.round(1000 * ((playCtx.baseLatency || 0) +
+    (playCtx.outputLatency || 0) + (settings.latency || 0)))));
+  source = playCtx.createMediaStreamSource(stream);
+  processor = new AudioWorkletNode(playCtx, 'vani-duplex', {numberOfInputs:2, numberOfOutputs:1,
+    outputChannelCount:[1], channelCount:1, channelCountMode:'explicit', processorOptions:{delay}});
+  processor.port.onmessage = ({data}) => {
     if (!micOn || !sessionReady || !ws || ws.readyState !== 1) return;
-    for (const sample of data) {
-      let weight = 1;
-      while (weight > 0) {
-        const take = Math.min(weight, samplesPerOutput - sampleWeight);
-        sampleSum += sample * take;
-        sampleWeight += take;
-        weight -= take;
-        if (sampleWeight < samplesPerOutput) continue;
-        const output = sampleSum / samplesPerOutput;
-        frame[frameOffset++] = Math.max(-32768, Math.min(32767, Math.round(output * 32767)));
-        sampleSum = sampleWeight = 0;
-        if (frameOffset === frame.length) {
-          ws.send(frame.buffer);
-          frames++;
-          frame = new Int16Array(320);
-          frameOffset = 0;
-        }
-      }
+    if (ws.bufferedAmount > 192 * 1024) {
+      logEvent('error', 'Audio connection is too slow; reconnect to resume live audio', '');
+      ws.close(); return;
     }
-    $('frames').textContent = frames;
+    ws.send(data);
+    if (++frames % 5 === 0) $('frames').textContent = frames;
   };
-  source.connect(processor); processor.connect(sink); sink.connect(micCtx.destination);
+  source.connect(processor, 0, 0);
+  speakerMix.connect(processor, 0, 1);
+  processor.connect(playCtx.destination);
   micOn = true;
-  logEvent('mic.start', '16k mono PCM16 stream active', micCtx.sampleRate + ' Hz');
+  logEvent('mic.start', mode === 'aec3' ? 'Reference AEC3 + ' + config.denoiser :
+    `Browser AEC/NS (AEC=${settings.echoCancellation}, NS=${settings.noiseSuppression})`, '20 ms');
+  return mode;
 }
 function stopMic(){
   micOn = false;
-  if (processor) processor.onaudioprocess = null;
+  if (processor) { processor.port.close(); speakerMix.disconnect(processor); processor.disconnect(); }
   if (source) source.disconnect();
-  if (sink) sink.disconnect();
   if (stream) stream.getTracks().forEach(t => t.stop());
-  processor = source = sink = stream = null;
+  processor = source = stream = null;
   $('level').style.width = '0%';
   logEvent('mic.stop', 'microphone released', '');
 }
@@ -396,6 +417,10 @@ function onMessage(raw){
     return;
   }
   switch (type) {
+    case 'audio.diagnostics':
+      $('level').style.width = Math.min(100, Math.round(m.rms * 900)) + '%';
+      if (m.debug) logEvent(type, `echo ${m.echo_frames} · overlap ${m.double_talk_frames} · delay ${m.delay_ms} ms`, m.peak_ms + ' ms DSP');
+      break;
     case 'session.ready':
       $('doneSpeaking').disabled = false;
       sessionReady = true;
@@ -501,12 +526,17 @@ async function start(){
   localStorage.setItem('agentKey', key);
   const voice = $('voice').value;
   busy = true; sessionReady = false; $('start').disabled = true; $('voice').disabled = true; resetTurn();
+  let audioMode;
+  try { audioMode = await startMic(); } catch (e) {
+    stopMic(); logEvent('error', 'mic failed: ' + e.message, '');
+    busy = false; $('start').disabled = false; $('voice').disabled = false; return;
+  }
   playAmbience();
   ws = new WebSocket(wsUrl() + '?key=' + encodeURIComponent(key));
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
     logEvent('ws.open', wsUrl(), '');
-    sendJson({type:'session.start', language:$('lang').value, mode:'latency', voice});
+    sendJson({type:'session.start', language:$('lang').value, mode:'latency', voice, audio_mode:audioMode});
     $('stop').disabled = false; $('cancel').disabled = false;
   };
   ws.onmessage = e => onMessage(e.data);
@@ -519,7 +549,6 @@ async function start(){
     if (e.code === 1008) logEvent('error', 'wrong API key — click Reset key, then paste the correct key', '');
     setState('idle'); $('start').disabled = false; $('voice').disabled = false; $('stop').disabled = true; $('cancel').disabled = true; busy = false;
   };
-  try { await startMic(); } catch (e) { logEvent('error', 'mic failed: ' + e.message, ''); }
 }
 function stop(){
   sessionReady = false;
@@ -824,6 +853,14 @@ SHORT_REPLIES = {
     "hi", "ok", "no", "हो", "होय", "હા", "ના", "ஆம்", "అవును",
 }
 
+FILLER_WORDS = NOISE_WORDS - SHORT_REPLIES - {"हम", "yes", "yeah", "okay", "ठीक", "अच्छा", "ओके"}
+HOLD_REPLY = re.compile(r"(?:^|\s)(?:जवाब मत (?:देना|दो)|(?:don t|do not) (?:answer|reply))(?:\s|$)")
+
+
+def is_filler(text: str) -> bool:
+    words = norm_text(text).split()
+    return not words or all(word in FILLER_WORDS for word in words)
+
 
 def is_transcript_fragment(text: str) -> bool:
     normalized = norm_text(text)
@@ -866,12 +903,12 @@ def trim_tts_end_burst(pcm: bytes) -> bytes:
 
 def remove_repeated_sentences(text: str) -> str:
     sentences = []
-    previous = None
+    seen = set()
     for sentence in SENTENCE_BOUNDARY.split(text.strip()):
         normalized = norm_text(sentence)
-        if normalized != previous:
+        if normalized and normalized not in seen:
             sentences.append(sentence)
-        previous = normalized
+            seen.add(normalized)
     return " ".join(sentences)
 
 
@@ -887,6 +924,17 @@ async def health() -> JSONResponse:
 
 
 app.add_api_route("/health", health, methods=["GET"])
+
+
+@app.get("/audio_worklet.js")
+async def audio_worklet() -> FileResponse:
+    return FileResponse(Path(__file__).with_name("audio_worklet.js"), media_type="text/javascript",
+                        headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/audio/config")
+async def audio_config() -> dict:
+    return {"aec3": APM_PATH.is_file(), "denoiser": "RNNoise" if RNNOISE_PATH else "WebRTC NS"}
 
 
 async def maya_voice_ids() -> list[str]:
@@ -933,11 +981,11 @@ input,select,textarea,button{font:inherit;padding:8px;color:inherit;background:#
 <main>
 <nav><a href="/">← Voice Agent</a></nav>
 <h1>Voice Cloning</h1>
-<p>Upload a clean 3–10 second WAV or FLAC clip of one speaker. Enter exactly what they say.</p>
+<p>Upload a clean 3–10 second MP3, WAV, or FLAC clip of one speaker. If you trim a longer recording, enter only the words in the selected clip.</p>
 <form id="clone">
   <label>Agent API key<input id="key" type="password" required autocomplete="off"></label>
   <div class="grid">
-    <label>Voice ID<input id="voice" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]*" placeholder="my-voice"></label>
+    <label>Voice ID<input id="voice" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.\x2D]*" placeholder="my-voice"></label>
     <label>Clip language<select id="lang">
       <option value="hi">Hindi</option><option value="en">English</option>
       <option value="as">Assamese</option><option value="bn">Bengali</option><option value="gu">Gujarati</option>
@@ -945,7 +993,7 @@ input,select,textarea,button{font:inherit;padding:8px;color:inherit;background:#
       <option value="or">Odia</option><option value="pa">Punjabi</option><option value="ta">Tamil</option><option value="te">Telugu</option>
     </select></label>
   </div>
-  <label>Reference audio<input id="audio" type="file" accept=".wav,.flac" required></label>
+  <label>Reference audio<input id="audio" type="file" accept=".mp3,.wav,.flac" required></label>
   <label>Exact transcript<textarea id="transcript" rows="3" required maxlength="4000"></textarea></label>
   <label class="consent"><input id="consent" type="checkbox" required> I own this voice or have the speaker's permission to clone it.</label>
   <button id="submit">Clone voice</button>
@@ -959,7 +1007,7 @@ $('clone').addEventListener('submit', async event => {
   event.preventDefault();
   const file = $('audio').files[0];
   if (!file || file.size > 12 * 1024 * 1024) {
-    $('status').textContent = 'Choose a WAV or FLAC file up to 12 MB.';
+    $('status').textContent = 'Choose an MP3, WAV, or FLAC file up to 12 MB.';
     return;
   }
   $('submit').disabled = true;
@@ -976,8 +1024,14 @@ $('clone').addEventListener('submit', async event => {
       body:JSON.stringify({voice_id:$('voice').value, lang:$('lang').value,
                           ref_text:$('transcript').value, ref_audio_b64:encoded, consent:$('consent').checked})
     });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.detail || 'Voice registration failed.');
+    const result = (response.headers.get('content-type') || '').includes('application/json')
+      ? await response.json().catch(() => null) : null;
+    if (!response.ok || !result?.id) {
+      const fallback = response.status === 413 ? 'Recording is too large. Upload a shorter clip.' :
+        response.status >= 500 ? 'Voice service unavailable (HTTP ' + response.status + '). Try again shortly.' :
+        'Voice registration failed (HTTP ' + response.status + ').';
+      throw new Error(typeof result?.detail === 'string' ? result.detail : fallback);
+    }
     $('status').textContent = result.id + ' is ready. Open Voice Agent and select it under Voice ID.';
   } catch (e) {
     $('status').textContent = e.message || 'Could not read the reference audio.';
@@ -986,6 +1040,9 @@ $('clone').addEventListener('submit', async event => {
   }
 });
 </script></html>"""
+
+
+voice_clone_lock = asyncio.Lock()
 
 
 @app.post("/api/voice-clones")
@@ -1010,28 +1067,50 @@ async def clone_voice(request: Request) -> JSONResponse:
     voice_id = payload["voice_id"]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", voice_id) or voice_id.casefold() == "plain":
         return JSONResponse({"detail": "Invalid voice ID"}, status_code=400)
+    if len(payload["ref_text"]) > 4000:
+        return JSONResponse({"detail": "Enter only the words in the reference clip"}, status_code=422)
+    if voice_clone_lock.locked():
+        return JSONResponse({"detail": "Another voice is being registered. Try again shortly."}, status_code=503)
+    async with voice_clone_lock:
+        return await register_voice_reference(payload, fields)
+
+
+async def register_voice_reference(payload: dict, fields: tuple[str, ...]) -> JSONResponse:
+    try:
+        wav = await asyncio.to_thread(reference_wav, payload["ref_audio_b64"])
+    except ValueError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=422)
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
             registered = await client.get(MAYA_HTTP + "/v1/voices")
             registered.raise_for_status()
-            if any(voice["id"].casefold() == voice_id.casefold() for voice in registered.json()["voices"]):
+            if any(voice["id"].casefold() == payload["voice_id"].casefold() for voice in registered.json()["voices"]):
                 return JSONResponse({"detail": "Voice ID already exists"}, status_code=409)
+            upstream = {field: payload[field] for field in fields}
+            upstream["ref_audio_b64"] = wav
             response = await client.post(
-                MAYA_HTTP + "/v1/voices", json={field: payload[field] for field in fields}
+                MAYA_HTTP + "/v1/voices", json=upstream
             )
+        if response.status_code >= 500:
+            log.warning("Maya voice registration returned HTTP %s", response.status_code)
+            return JSONResponse({"detail": "Maya could not process this clip right now. Try again shortly."}, status_code=503)
         result = response.json()
-    except (httpx.HTTPError, ValueError):
+        if response.status_code == 201 and isinstance(result["id"], str):
+            return JSONResponse({"id": result["id"]}, status_code=201)
+        if 400 <= response.status_code < 500:
+            message = result.get("error", {}).get("message", "Maya could not register this voice")
+            return JSONResponse({"detail": message}, status_code=response.status_code)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
         return JSONResponse({"detail": "Maya voice registration unavailable"}, status_code=502)
-    if response.status_code == 201:
-        return JSONResponse({"id": result["id"]}, status_code=201)
-    return JSONResponse(
-        {"detail": result.get("error", {}).get("message", "Maya could not register this voice")},
-        status_code=response.status_code,
-    )
+    return JSONResponse({"detail": "Invalid response from Maya voice registration"}, status_code=502)
 
 
 class Converse:
     def __init__(self, ws: WebSocket, accepted: bool = False) -> None:
+        self.duplex_audio: DuplexAudio | None = None
+        self.audio_context = (False, False, False)
+        self.audio_frames = self.echo_frames = self.double_talk_frames = 0
+        self.audio_peak_ms = 0.
         self.ws = ws
         self.accepted = accepted
         self.send_lock = asyncio.Lock()
@@ -1087,7 +1166,7 @@ class Converse:
         self.last_ui_len = 0
         self.tts_queue: asyncio.Queue[str | None] = asyncio.Queue()
         self.tts_offset = 0
-        self.last_spoken_sentence: str | None = None
+        self.spoken_sentences: set[str] = set()
         self.session_started = time.monotonic()
         self.word_times: list[dict[str, Any]] = []
         self.acknowledged = False
@@ -1180,6 +1259,15 @@ class Converse:
             self.state.language = str(event.get("language") or "hi")
             self.state.voice = voices_by_id[requested]
             self.state.mode = str(event.get("mode") or "latency")
+            audio_mode = event.get("audio_mode")
+            if audio_mode in ("native", "aec3") and self.duplex_audio is None:
+                try:
+                    self.duplex_audio = DuplexAudio(audio_mode)
+                except (OSError, RuntimeError) as exc:
+                    log.error("audio frontend initialization failed: %s", type(exc).__name__)
+                    await self.send({"type": "error", "message": "audio processor unavailable"})
+                    await self.ws.close(code=1011)
+                    return
             await self.start_asr()
             return
         if kind == "input.commit":
@@ -1209,27 +1297,58 @@ class Converse:
                     self.playback_playing = event.get("playing") is True
                     self.playback_at = time.monotonic()
                     self.record_played_pieces(position, playing=self.playback_playing)
-                    if was_playing != self.browser_playing():
+                    if was_playing != self.browser_playing() and self.duplex_audio is None:
                         self.schedule_decision(urgent=True)
             return
         if kind == "playback.done" and self.reply_id and event.get("reply_id") == self.reply_id:
             self.record_played_pieces(self.audio_sent)
             self.reply_played = True
-            self.schedule_decision(urgent=True)
+            if self.duplex_audio is None:
+                self.schedule_decision(urgent=True)
             return
         if kind == "session.stop":
             await self.send({"type": "session.stopped"})
 
     async def handle_audio(self, frame: bytes) -> None:
-        if len(frame) != 640:
-            await self.send({"type": "error", "message": "expected 640-byte PCM16 16k frame"})
+        expected = PACKET_BYTES if self.duplex_audio else 640
+        if len(frame) != expected:
+            await self.send({"type": "error", "message": f"expected {expected}-byte audio frame"})
             return
         if self.asr_ws is None:
             await self.send({"type": "error", "message": "session not started"})
             return
+        echo_only = playback = double_talk = False
+        if self.duplex_audio:
+            try:
+                clean = self.duplex_audio.process(frame)
+            except (ValueError, RuntimeError, OSError):
+                await self.send({"type": "error", "message": "duplex audio processing failed"})
+                await self.ws.close(code=1011)
+                return
+            frame = clean.pcm
+            playback, echo_only, double_talk = clean.playback, clean.echo_only, clean.double_talk
+            context = (playback, echo_only, double_talk)
+            if context != self.audio_context:
+                await self.asr_ws.send(json.dumps({"type": "input.audio_context", "echo_only": echo_only,
+                    "vad_threshold": PLAYBACK_VAD_THRESHOLD if playback and not double_talk else None}))
+                self.audio_context = context
+            self.audio_frames += 1
+            self.echo_frames += echo_only
+            self.double_talk_frames += double_talk
+            self.audio_peak_ms = max(self.audio_peak_ms, clean.processing_ms)
+            if self.audio_frames % 50 == 0:
+                metrics = {"mode": self.duplex_audio.mode, "echo_frames": self.echo_frames,
+                           "double_talk_frames": self.double_talk_frames, "delay_ms": round(clean.delay_ms, 1),
+                           "peak_ms": round(self.audio_peak_ms, 2), "rms": round(clean.rms, 4),
+                           "correlation": round(clean.correlation, 2)}
+                if AUDIO_DEBUG:
+                    log.info("duplex audio %s", metrics)
+                await self.send({"type": "audio.diagnostics", "debug": AUDIO_DEBUG, **metrics})
+                self.audio_peak_ms = 0.
         await self.asr_ws.send(frame)
         samples = array("h", frame)
-        if sum(sample * sample for sample in samples) >= len(samples) * (32768 * MIC_VOICE_RMS) ** 2:
+        threshold = PLAYBACK_MIC_VOICE_RMS if playback and not double_talk else MIC_VOICE_RMS
+        if not echo_only and sum(sample * sample for sample in samples) >= len(samples) * (32768 * threshold) ** 2:
             now = time.monotonic()
             self.mic_quiet_frames = 0
             self.mic_voice_frames = min(self.mic_voice_frames + 1, 3)
@@ -1238,6 +1357,12 @@ class Converse:
             if self.mic_voice_frames == 3 and not self.mic_active:
                 self.mic_active = True
                 self.mic_started_at = now - 0.04
+                if self.pause_reached or self.endpoint_timer is not None or self.endpoint_recheck:
+                    self.reset_endpoint()
+                    self.pause_reached = False
+                if self.duplex_audio is None:
+                    self.schedule_decision(urgent=True)
+            if self.mic_voice_frames == 3 and self.speech_cue_due(now):
                 self.schedule_decision(urgent=True)
         else:
             self.mic_voice_frames = 0
@@ -1287,6 +1412,8 @@ class Converse:
     async def handle_asr_event(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
         text = str(event.get("text") or "").strip()
+        if kind in ("transcript.partial", "transcript.final") and is_filler(text):
+            text = ""
         if kind == "transcript.final" and is_transcript_fragment(text):
             text = ""
         if kind == "speech.started":
@@ -1372,11 +1499,41 @@ class Converse:
 
     def on_endpoint_recheck(self) -> None:
         self.endpoint_timer = None
-        if not self.input_committed and (self.pause_reached or not self.segment_has_text or not self.asr_segment_open):
+        if self.input_committed or self.mic_active and not self.user_done:
+            return
+        if self.pause_reached or self.user_done or not self.asr_segment_open:
             self.silence_check += 1
             self.endpoint_recheck = True
-            self.schedule_decision(urgent=True)
-            self.arm_endpoint_recheck()
+            if self.assistant_active() and self.has_unanswered_input():
+                self.endpoint_timer = asyncio.get_running_loop().call_later(
+                    DECISION_BUSY_RETRY_SECONDS, self.on_endpoint_recheck)
+            else:
+                self.schedule_decision(urgent=True)
+
+    def has_unanswered_input(self) -> bool:
+        return (not self.input_committed and self.answered_turn_id != self.transcript_id
+                and not is_filler(self.state.last_partial)
+                and not HOLD_REPLY.search(norm_text(self.state.last_partial))
+                and self.keep_saying_text != norm_text(self.state.last_partial))
+
+    def endpoint_reply_due(self) -> bool:
+        return ((self.endpoint_recheck or self.user_done) and self.has_unanswered_input()
+                and (self.user_done or not self.mic_active) and not self.assistant_active())
+
+    def speech_cue_due(self, now: float | None = None) -> str | None:
+        now = time.monotonic() if now is None else now
+        if (not self.mic_active or not self.asr_segment_open or not self.segment_has_text
+                or self.pause_reached or self.user_done or self.user_started_ms is None
+                or now - self.last_voice_at > 0.18 or self.assistant_active()
+                or not self.has_unanswered_input() or self.interjected):
+            return None
+        onset = max(self.mic_started_at, self.session_started + self.user_started_ms / 1000)
+        elapsed = now - onset
+        if elapsed >= INTERRUPT_AFTER_SECONDS:
+            return "INTERRUPT"
+        if elapsed >= ACK_AFTER_SECONDS and not self.acknowledged and now - self.ack_at >= ACK_COOLDOWN_SECONDS:
+            return "ACKNOWLEDGE"
+        return None
 
     def replied_text(self) -> str:
         if self.reply_action != "REPLY":
@@ -1418,7 +1575,8 @@ class Converse:
         self.state.last_partial = text
         self.state.committed = text if stable else ""
         noise_tail = self.is_noise_tail(text)
-        if final and (norm_text(text) == self.early_reply_text or noise_tail):
+        if final and (self.answered_turn_id == self.transcript_id
+                      or norm_text(text) == self.early_reply_text or noise_tail):
             self.input_committed = True
             self.reset_endpoint()
         if changed:
@@ -1435,7 +1593,18 @@ class Converse:
     def schedule_decision(self, *, observation: bool = False, urgent: bool = False) -> None:
         if not self.state.last_partial or self.input_committed and not observation:
             return
-        key = self.decision_key()
+        if is_filler(self.state.last_partial):
+            self.last_action = "WAIT"
+            self.pending_decision = None
+            return
+        if self.answered_turn_id == self.transcript_id and not self.assistant_active():
+            return
+        force_reply = not observation and self.endpoint_reply_due()
+        cue = None if observation or force_reply else self.speech_cue_due()
+        key = (*self.decision_key(), cue)
+        if (cue and self.last_submitted_key is not None
+                and self.last_submitted_key[0] == key[0] and self.last_submitted_key[-1] == cue):
+            return  # Keep the queued cue; dispatch uses the latest transcript.
         if key == self.last_submitted_key:
             return
         if not urgent and self.trivial_change(norm_text(key[1])):
@@ -1449,6 +1618,8 @@ class Converse:
         self.decision_sequence += 1
         context = self.conversation_state()
         context["observation_only"] = observation
+        context["endpoint_reply"] = force_reply
+        context["speech_cue"] = cue
         notice = asyncio.create_task(self.send({
             "type": "decision.context", "text": key[1],
             "transcript_id": key[0], "revision": self.transcript_revision,
@@ -1458,8 +1629,10 @@ class Converse:
         }))
         self.bg_tasks.add(notice)
         notice.add_done_callback(self.bg_tasks.discard)
-        pending = (key, self.decision_sequence, context, urgent)
+        pending = (key, self.decision_sequence, context)
         self.pending_decision = pending
+        if (force_reply or cue) and self.decision_task is not None and not self.decision_task.done():
+            self.decision_task.cancel()
         if self.decision_task is None or self.decision_task.done():
             if urgent and self.decision_timer is not None:
                 self.decision_timer.cancel()
@@ -1474,13 +1647,24 @@ class Converse:
         return 0 < added <= 3 and not new_word
 
     def start_pending_decision(self) -> None:
+        if self.decision_timer is not None:
+            self.decision_timer.cancel()
+            self.decision_timer = None
         if self.pending_decision is None:
             return
         if self.decision_task is not None and not self.decision_task.done():
             return
-        key, sequence, context, urgent = self.pending_decision
+        key, sequence, context = self.pending_decision
+        if key[0] != self.transcript_id or (self.answered_turn_id == self.transcript_id
+                                            and not self.assistant_active()):
+            self.pending_decision = None
+            return
+        if self.turn_task is not None and not self.turn_task.done() and not has_stop_intent(key[1]):
+            self.decision_timer = asyncio.get_running_loop().call_later(
+                DECISION_BUSY_RETRY_SECONDS, self.start_pending_decision)
+            return
         now = time.monotonic()
-        if not urgent:
+        if not context["endpoint_reply"] and not context.get("speech_cue"):
             delay = self.last_decision_started + DECISION_MIN_INTERVAL_SECONDS - now
             if delay > 0:
                 if self.decision_timer is None or self.decision_timer.cancelled():
@@ -1650,8 +1834,13 @@ class Converse:
             await self.send({"type": "decision.input", "text": text, **ids,
                              "last_word": state["last_word"], "silence_ms": state["silence_ms"],
                              "ms_since_last_word_observed": state["ms_since_last_word_observed"]})
-            async with asyncio.timeout(DECISION_TIMEOUT_SECONDS):
-                action = await gemma.decide(context, self.history, request_id)
+            if context.get("endpoint_reply"):
+                action = "REPLY"
+            elif cue := context.get("speech_cue"):
+                action = cue
+            else:
+                async with asyncio.timeout(DECISION_TIMEOUT_SECONDS):
+                    action = await gemma.decide(context, self.history, request_id)
         except asyncio.CancelledError:
             await gemma.abort(request_id)
             raise
@@ -1673,6 +1862,7 @@ class Converse:
             decided = norm_text(text)
             turn = context["current_turn"]
             noisy_tail = self.is_noise_tail(text)
+            endpoint_reply = context.get("endpoint_reply", False)
             ack_suppressed = action == "ACKNOWLEDGE" and (self.acknowledged or not state["can_acknowledge"])
             if ack_suppressed:
                 action = "WAIT"
@@ -1689,9 +1879,23 @@ class Converse:
                               and bool(self.replied_text()))
             keep_stage_wait = action == "WAIT" and answered_reply and not noisy_tail
             starts_speech = action in ("REPLY", "ACKNOWLEDGE", "INTERRUPT")
-            premature = starts_speech and (not current.startswith(decided) or len(current) - len(decided) > 8)
+            still_speaking = self.asr_segment_open and not self.pause_reached and not self.user_done
+            if action in ("ACKNOWLEDGE", "INTERRUPT"):
+                premature = (not still_speaking or (self.duplex_audio is not None and not self.mic_active)
+                             or (not context.get("speech_cue") and not (current == decided or current.startswith(decided + " "))))
+                text = self.state.last_partial
+            else:
+                premature = starts_speech and not endpoint_reply and (
+                    not current.startswith(decided) or len(current) - len(decided) > 8)
+            if endpoint_reply:
+                text = self.state.last_partial
             stale = (key[0] != self.transcript_id or sequence < self.last_applied_sequence
                      or premature or starts_speech and self.assistant_active()
+                     or action == "INTERRUPT" and self.interjected
+                     or endpoint_reply and not self.endpoint_reply_due()
+                     or context.get("speech_cue") is not None and self.speech_cue_due() != context["speech_cue"]
+                     or action == "REPLY" and not endpoint_reply and still_speaking and self.mic_active
+                     or action == "REPLY" and self.answered_turn_id == self.transcript_id
                      or noisy_tail and starts_speech
                      or action == "STOP" and not self.assistant_active())
             observed = self.input_committed or context["observation_only"] or ack_suppressed
@@ -1750,7 +1954,7 @@ class Converse:
                 self.start_reply(text, action=action)
             elif action in ("REPLY", "INTERRUPT"):
                 self.drop_same_text_pending(key, decided)
-                self.input_committed = action == "REPLY" and not self.asr_segment_open
+                self.input_committed = action == "REPLY" and (endpoint_reply or not self.asr_segment_open)
                 if self.input_committed:
                     self.reset_endpoint()
                 elif action == "REPLY":
@@ -1785,10 +1989,17 @@ class Converse:
         self.decision_task = None
 
     def start_reply(self, transcript: str, *, action: str) -> None:
+        # Ignore duplicate/superseded reply triggers while one is already active.
+        if (self.turn_task is not None and not self.turn_task.done()
+                or action == "REPLY" and self.answered_turn_id == self.transcript_id):
+            log.info("reply ignored: active task or duplicate turn")
+            return
         reply_id = uuid.uuid4().hex
         self.reply_id = reply_id
         self.reply_transcript_id = self.transcript_id
         self.reply_action = action
+        if action == "REPLY":
+            self.answered_turn_id = self.transcript_id
         self.reply_input = transcript if action != "ACKNOWLEDGE" else ""
         self.reply_history_index = None
         self.reply_audio_until = self.audio_sent = 0.0
@@ -1799,7 +2010,7 @@ class Converse:
         self.playback_logged.clear()
         self.piece_ends.clear()
         self.last_ui_len = self.tts_offset = 0
-        self.last_spoken_sentence = None
+        self.spoken_sentences.clear()
         self.tts_queue = asyncio.Queue()
         self.turn_task = asyncio.create_task(self.run_turn(reply_id, transcript, action, self.conversation_state()))
 
@@ -1827,10 +2038,15 @@ class Converse:
                 prompt = ("Cut in briefly with the immediate correction, clarification, or one short "
                           "refocusing question. Do not repeat or summarize everything the user said.")
                 max_tokens = 48
-            answer = await gemma.respond_stream(
-                prompt, on_text, self.state.language, self.history, request_id=reply_id,
-                context=context, max_tokens=max_tokens,
-            )
+            cues = LIVE_CUES.get(self.state.language)
+            if cues and (action == "ACKNOWLEDGE" or
+                         action == "INTERRUPT" and context["current_turn"]["long_user_turn"]):
+                answer = cues[0 if action == "ACKNOWLEDGE" else 1]
+            else:
+                answer = await gemma.respond_stream(
+                    prompt, on_text, self.state.language, self.history, request_id=reply_id,
+                    context=context, max_tokens=max_tokens,
+                )
             self.queue_speech(answer, final=True)
             self.tts_queue.put_nowait(None)
             answer = remove_repeated_sentences(answer)
@@ -1875,9 +2091,9 @@ class Converse:
         pieces = []
         for sentence in SENTENCE_BOUNDARY.split(tail[:cut].strip()):
             normalized = norm_text(sentence)
-            if normalized and normalized != self.last_spoken_sentence:
+            if normalized and normalized not in self.spoken_sentences:
                 pieces.append(sentence)
-                self.last_spoken_sentence = normalized
+                self.spoken_sentences.add(normalized)
         if pieces:
             self.tts_queue.put_nowait(" ".join(pieces))
 
@@ -1963,6 +2179,9 @@ class Converse:
             log.info("reply interrupted: %s", reason)
 
     async def cleanup(self) -> None:
+        if self.duplex_audio is not None:
+            self.duplex_audio.close()
+            self.duplex_audio = None
         if self.asr_task is not None:
             self.asr_task.cancel()
             await asyncio.gather(self.asr_task, return_exceptions=True)

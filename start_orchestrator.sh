@@ -3,7 +3,8 @@ set -euo pipefail
 BASE="${VANI_BASE:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}"
 cd "$BASE"
 export GEMMA_MODEL="$BASE"/models/gemma-4-12b-qat-w4a16-ct
-export VLLM_GPU_UTIL="${VLLM_GPU_UTIL:-0.49}"
+# Reserve headroom for the ASR and Maya CUDA workloads on a shared 24 GiB GPU.
+export VLLM_GPU_UTIL="${VLLM_GPU_UTIL:-0.43}"
 export VLLM_MAX_LEN="${VLLM_MAX_LEN:-2048}"
 export VLLM_MAX_SEQS="${VLLM_MAX_SEQS:-2}"
 export VLLM_USE_FLASHINFER_SAMPLER=0

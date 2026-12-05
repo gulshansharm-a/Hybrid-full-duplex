@@ -34,6 +34,7 @@ from app.engine.scheduler import (
     StalePartialError,
 )
 from app.schemas.protocol import (
+    AudioContextEvent,
     InputCommitEvent,
     ProtocolErrorCode,
     ProtocolErrorEvent,
@@ -208,6 +209,17 @@ async def _serve_websocket(
                         "session.start can only be sent once",
                     )
                     return
+                if payload.get("type") == "input.audio_context":
+                    try:
+                        audio_context = AudioContextEvent.model_validate(payload)
+                    except ValidationError:
+                        await _protocol_failure(
+                            websocket, send_lock, "MALFORMED_EVENT", "invalid audio context"
+                        )
+                        return
+                    session.playback_threshold = audio_context.vad_threshold
+                    session.echo_only = audio_context.echo_only
+                    continue
                 try:
                     InputCommitEvent.model_validate_json(text)
                 except ValidationError:
@@ -215,7 +227,7 @@ async def _serve_websocket(
                         websocket,
                         send_lock,
                         "UNKNOWN_EVENT",
-                        "only input.commit is valid after session.start",
+                        "only input.commit or input.audio_context is valid after session.start",
                     )
                     return
                 if session.buffer.empty:
@@ -382,7 +394,9 @@ async def _handle_audio_frame(
             await _close(websocket, 1011)
             return False
         was_active = session.endpoint.active
-        is_speech = score >= threshold
+        if session.playback_threshold is not None:
+            threshold = max(threshold, session.playback_threshold)
+        is_speech = score >= threshold and not session.echo_only
         if session.vad_provider_name is not None:
             _record_vad_metric(
                 websocket, "record_vad_decision", session.vad_provider_name, is_speech

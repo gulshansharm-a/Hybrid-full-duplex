@@ -14,6 +14,12 @@
 !diag_ws.sh
 !extract_js.py
 !asr_config.py
+!audio_frontend.py
+!voice_reference.py
+!audio_worklet.js
+!audio_apm.cc
+!AUDIO_FRONTEND.md
+!build_audio_apm.sh
 !test_*.py
 !indicconformer-realtime-asr/
 !indicconformer-realtime-asr/**

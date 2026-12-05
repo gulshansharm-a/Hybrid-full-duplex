@@ -71,3 +71,5 @@ class _LiveSession:
     epoch: int = 0
     last_partial: str = ""
     partial_task: asyncio.Task[None] | None = None
+    playback_threshold: float | None = None
+    echo_only: bool = False

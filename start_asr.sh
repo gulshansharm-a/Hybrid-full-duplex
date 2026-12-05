@@ -19,7 +19,11 @@ export ASR_MODEL_REVISION=e9b71b369c048e2c6b634d4c131061c34e441179
 export ASR_MODEL_MANIFEST="$ASR_MODEL_DIR/model-manifest.json"
 export ASR_OFFLINE=true
 export ASR_REQUIRE_CUDA=true
-export ASR_VAD_PROVIDER=webrtc
+export ASR_VAD_PROVIDER="${ASR_VAD_PROVIDER:-silero}"
+if [[ "$ASR_VAD_PROVIDER" == silero ]]; then
+  export ASR_VAD_MODEL_PATH="${ASR_VAD_MODEL_PATH:-$BASE/models/silero/silero_vad.onnx}"
+  export ASR_VAD_MODEL_SHA256="${ASR_VAD_MODEL_SHA256:-$(.venv/bin/python -c 'from app.vad.artifact import SILERO_VAD_MODEL_SHA256; print(SILERO_VAD_MODEL_SHA256)')}"
+fi
 export ASR_VAD_SPEECH_END_MS=500
 export ASR_VAD_WEBRTC_MODE=1
 

@@ -56,8 +56,14 @@ class InputCommitEvent(ProtocolEvent):
     type: Literal["input.commit"] = "input.commit"
 
 
+class AudioContextEvent(ProtocolEvent):
+    type: Literal["input.audio_context"]
+    echo_only: bool
+    vad_threshold: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+
+
 ClientEvent = Annotated[
-    SessionStartEvent | InputCommitEvent,
+    SessionStartEvent | InputCommitEvent | AudioContextEvent,
     Field(discriminator="type"),
 ]
 

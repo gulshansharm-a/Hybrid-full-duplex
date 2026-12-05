@@ -209,7 +209,10 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
             await self.settle()
             await self.asr("transcript.final", "आज मौसम कैसा है")
             await self.settle()
-        _, before, after, finalized = (call.args[0]["state"] for call in decide.await_args_list)
+        _, before, finalized = (call.args[0]["state"] for call in decide.await_args_list)
+        after = next(call.args[0]["context"]["state"] for call in self.ws.send_json.await_args_list
+                     if call.args[0]["type"] == "decision.context"
+                     and call.args[0]["context"]["endpoint_reply"])
         self.assertFalse(finalized["asr_segment_open"])
         self.assertTrue(after["asr_segment_open"])
         self.assertTrue(after["endpoint_recheck"])
@@ -234,7 +237,11 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.asr_ended_at, original)
         finals = [call.args[0] for call in self.ws.send_json.await_args_list if call.args[0]["type"] == "asr.final"]
         self.assertEqual(len(finals), 1)
-        first, _, last = [call.args[0] for call in decide.await_args_list]
+        first = decide.await_args.args[0]
+        decide.assert_awaited_once()
+        last = next(call.args[0]["context"] for call in self.ws.send_json.await_args_list
+                    if call.args[0]["type"] == "decision.context"
+                    and call.args[0]["context"]["endpoint_reply"])
         self.assertGreater(last["current_time_ms"], first["current_time_ms"])
         self.assertGreater(last["state"]["user_silence_ms"], first["state"]["user_silence_ms"])
         self.start_reply.assert_called_once_with("हेलो भाई कैसे हो", action="REPLY")
@@ -258,8 +265,91 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
             main.gemma, "respond_stream", return_value="अच्छा, समझ गया।",
         ) as generate:
             await self.session.run_turn("ack-id", "मेरी बात", "ACKNOWLEDGE", self.session.conversation_state())
-        self.assertEqual(spoken, ["अच्छा, समझ गया।"])
-        self.assertEqual(generate.await_args.kwargs["max_tokens"], 36)
+        self.assertEqual(spoken, [main.LIVE_CUES["hi"][0]])
+        generate.assert_not_awaited()
+
+    async def test_sustained_mic_cues_without_new_asr_revision(self):
+        session = self.session
+        session.state.language = "hi"
+        session.asr_ws = AsyncMock()
+        session.mic_active = True
+        session.mic_voice_frames = 3
+        session.mic_started_at = time.monotonic()
+        session.last_voice_at = session.mic_started_at
+        with patch.object(main.gemma, "decide", return_value="WAIT") as decide:
+            await self.asr("transcript.partial", "मैं आपको अपनी बात बताता हूँ")
+            await self.settle()
+            revision = session.transcript_revision
+            loud = (2400).to_bytes(2, "little", signed=True) * 320
+            with patch.object(main, "ACK_AFTER_SECONDS", 0):
+                await session.handle_audio(loud)
+                await self.settle()
+                await session.handle_audio(loud)
+                await self.settle()
+            with patch.object(main, "INTERRUPT_AFTER_SECONDS", 0):
+                await session.handle_audio(loud)
+                await self.settle()
+            self.assertEqual(session.transcript_revision, revision)
+            decide.assert_awaited_once()
+        self.assertEqual([call.kwargs['action'] for call in self.start_reply.call_args_list],
+                         ["ACKNOWLEDGE", "INTERRUPT"])
+        self.assertFalse(session.input_committed)
+
+    async def test_endpoint_bypasses_slow_controller_and_late_final_cannot_double_reply(self):
+        started = asyncio.Event()
+        replies = []
+
+        async def slow_decision(*_):
+            started.set()
+            await asyncio.sleep(10)
+
+        async def run_turn(_, text, action, context):
+            replies.append((text, action))
+            self.session.turn_task = None
+
+        self.session.start_reply = main.Converse.start_reply.__get__(self.session)
+        with patch.object(main, "SILENCE_RECHECK_SECONDS", (0.01,)), patch.object(
+            main.gemma, "decide", side_effect=slow_decision,
+        ) as decide, patch.object(self.session, "run_turn", side_effect=run_turn):
+            await self.asr("transcript.partial", "आज मौसम कैसा है")
+            await asyncio.wait_for(started.wait(), 1)
+            await self.session.commit_on_pause()
+            await asyncio.sleep(0.05)
+            await self.asr("transcript.final", "आज मौसम कैसा है बताओ")
+            await self.asr("transcript.final", "आज मौसम कैसा है बताओ")
+            await self.settle()
+        decide.assert_awaited_once()
+        self.assertEqual(replies, [("आज मौसम कैसा है", "REPLY")])
+
+    async def test_ack_and_interrupt_still_execute_when_asr_appends_words(self):
+        for action in ("ACKNOWLEDGE", "INTERRUPT"):
+            with self.subTest(action=action):
+                self.session.transcript_id = action
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def decide(*_):
+                    entered.set()
+                    await release.wait()
+                    return action
+
+                self.start_reply.reset_mock()
+                with patch.object(main.gemma, "decide", side_effect=decide):
+                    await self.asr("transcript.partial", "मैं बता रहा हूँ")
+                    await asyncio.wait_for(entered.wait(), 1)
+                    await self.asr("transcript.partial", "मैं बता रहा हूँ कि कल वहाँ क्या हुआ था")
+                    release.set()
+                    await self.settle()
+                self.start_reply.assert_called_once_with("मैं बता रहा हूँ कि कल वहाँ क्या हुआ था", action=action)
+
+    async def test_filler_only_does_not_call_gemma(self):
+        with patch.object(main.gemma, "decide") as decide:
+            await self.asr("speech.started")
+            await self.asr("transcript.partial", "हम्म उम्म")
+            await self.asr("transcript.final", "हम्म उम्म")
+            self.session.on_endpoint_recheck()
+            await self.settle()
+        decide.assert_not_awaited()
+        self.start_reply.assert_not_called()
 
     async def test_noise_after_early_reply_keeps_last_stage(self):
         with patch.object(main.gemma, "decide", side_effect=["REPLY", "WAIT"]) as decide:

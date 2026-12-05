@@ -1,5 +1,7 @@
 # VANI-FD
 
+For browser echo cancellation, noisy-room setup, Silero thresholds, and acoustic testing, see [Duplex audio frontend](AUDIO_FRONTEND.md).
+
 For the current six-action runtime behavior, see [the conversation controller](FULL_DUPLEX.md#current-controller). The earlier early-draft and WAIT/SPEAK descriptions below are historical.
 
 ### Run a fresh checkout locally
@@ -31,7 +33,7 @@ VANI-FD is a real-time voice conversation system for Hindi/Hinglish. It is **not
 - If the user adds more words, the draft is extended with `USER_ADDITION` context instead of being thrown away.
 - A tiny controller model emits action tokens (`A/L/F/W`) for backchannels, listening, finalizing, or waiting.
 - Final speech is produced by Maya2 TTS and streamed back to the browser as PCM audio.
-- Browser-side echo gating prevents the agent from hearing its own speaker output.
+- The duplex audio frontend uses the speaker reference and cleaned capture to prevent the agent from reacting to playback.
 
 The project currently runs on an RTX 3090 VPS with three local services and one public tunnel.
 
@@ -80,7 +82,7 @@ The project currently runs on an RTX 3090 VPS with three local services and one 
 | Layer | Technology | Purpose |
 |---|---|---|
 | Browser UI | Plain HTML + CSS + JavaScript, embedded as `WEB_UI` in `main.py` | Mic capture, live transcript, event stream, latency cards, audio playback |
-| Audio input | Web Audio API `ScriptProcessorNode`, 16 kHz mono PCM16 | Splits mic audio into 640-byte / 20 ms frames |
+| Audio input | Shared 48 kHz AudioWorklet, browser AEC/NS or reference AEC3, Silero VAD | Continuously pairs capture with speaker PCM; sends cleaned 16 kHz PCM to ASR |
 | Public access | Cloudflare quick tunnel | Exposes local `:9000` as `wss://<tunnel>.trycloudflare.com` |
 | Orchestrator | FastAPI + uvicorn + asyncio, port `9000` | WebSocket session, auth, state machine, event routing |
 | ASR | `ShivamB25/indicconformer-realtime-asr` + `ai4bharat/indic-conformer-600m-multilingual`, port `8000` | Streaming Hindi/Indic speech-to-text |
@@ -202,7 +204,9 @@ HTTP streaming is used for TTS instead of Maya WebSocket because the WS path had
 
 Short backchannel text is cached per language in `ack_cache`. It is fetched once from Maya and sent with label `ack`. ACK audio does not kill the final answer anymore; final `tts.start` clears the queue cleanly.
 
-### 4.8 Barge-in and echo control
+### 4.8 Barge-in and echo control (historical)
+
+The current path is described in [Duplex audio frontend](AUDIO_FRONTEND.md). It does not pause mic frames during playback. The original echo-gate behavior below is retained for historical context.
 
 There are two cancellation paths:
 

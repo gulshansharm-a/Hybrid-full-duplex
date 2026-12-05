@@ -303,3 +303,12 @@ fragmentation, stream isolation/release, reset/final/disconnect paths, threshold
 boundaries, capacity/deadline/inference failures, and native/OpenAI event order.
 Official CUDA availability, no-CPU-fallback, warmup, quality, and latency claims
 require the protected GPU workflow on an actual NVIDIA runner.
+# VANI-FD native input context
+
+The native realtime transport accepts an optional `input.audio_context` event after
+`session.start`. It applies to subsequent PCM frames until changed. An `echo_only`
+frame is still scored by the stream VAD to preserve its state, but cannot open or
+extend the speech endpoint. `vad_threshold` is an optional additional score floor;
+`null` restores the session threshold. This is connection-local transport policy.
+The VANI-FD proxy sends it before the associated cleaned PCM, while existing clients
+continue to use the original 640-byte frames and `input.commit` unchanged.

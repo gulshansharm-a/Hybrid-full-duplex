@@ -16,7 +16,7 @@ echo "[bootstrap] installing orchestrator deps"
 uv python install 3.11
 [[ -x "$BASE/venvs/orchestrator/bin/python" ]] || uv venv --python 3.11 "$BASE/venvs/orchestrator"
 uv pip install --python "$BASE/venvs/orchestrator/bin/python" --torch-backend "$UV_TORCH_BACKEND" \
-  "$VLLM_PACKAGE" fastapi 'uvicorn[standard]' websockets httpx python-multipart
+  "$VLLM_PACKAGE" fastapi 'uvicorn[standard]' websockets httpx python-multipart 'av>=14,<19'
 
 echo "[bootstrap] installing maya venv"
 [[ -x "$BASE/venvs/maya/bin/python" ]] || uv venv --python 3.11 "$BASE/venvs/maya"
@@ -34,6 +34,7 @@ HF="$BASE/venvs/maya/bin/hf"
 echo "[bootstrap] installing official ASR service"
 cd "$BASE/indicconformer-realtime-asr"
 uv sync --frozen --extra official-gpu --no-group dev
+"$BASE/indicconformer-realtime-asr/.venv/bin/python" -m scripts.download_vad_model --output-dir "$BASE/models/silero"
 "$BASE/indicconformer-realtime-asr/.venv/bin/python" -m scripts.download_model \
   --repository ai4bharat/indic-conformer-600m-multilingual \
   --revision e9b71b369c048e2c6b634d4c131061c34e441179 \

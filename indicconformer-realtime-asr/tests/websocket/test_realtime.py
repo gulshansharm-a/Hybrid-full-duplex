@@ -43,6 +43,23 @@ def test_vad_emits_speech_started_before_commit() -> None:
         assert realtime.expect("transcript.final")["decoder"] == "rnnt"
 
 
+def test_audio_context_blocks_echo_onset_then_allows_near_end_overlap() -> None:
+    app = create_app(Settings(environment="test"), engine=MockEngine())
+    with TestClient(app) as client, client.websocket_connect(REALTIME_PATH) as socket:
+        realtime = RealtimeDriver(socket)
+        realtime.send_start(language="hi", vad=True)
+        realtime.expect("session.ready")
+        socket.send_json({"type": "input.audio_context", "echo_only": True, "vad_threshold": 0.65})
+        realtime.send_frames([speech_frame()] * 6)
+        realtime.send_commit()
+        assert realtime.expect("error")["code"] == "EMPTY_UTTERANCE"
+        socket.send_json({"type": "input.audio_context", "echo_only": False, "vad_threshold": None})
+        realtime.send_frames([speech_frame()] * 3)
+        realtime.expect("speech.started")
+        realtime.send_commit()
+        assert realtime.expect("transcript.final")["audio_duration_ms"] == 60
+
+
 def test_invalid_transport_contract_closes_cleanly() -> None:
     app = create_app(Settings(environment="test"), engine=MockEngine())
     with TestClient(app) as client, client.websocket_connect(REALTIME_PATH) as socket:
