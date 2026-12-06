@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -39,6 +40,83 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(codes({**base, "interjected": True}), "WRA")
         self.assertEqual(codes(base, observation_only=True), "W")
         self.assertEqual(codes({**base, "assistant_active": True}, observation_only=True), "WKS")
+
+    async def test_agent_task_is_scoped_to_session_and_keeps_fixed_prompt(self):
+        task = "Help callers book a test drive."
+        other = main.Converse(AsyncMock())
+        with patch.object(main, "maya_voice_ids", return_value=[main.DEFAULT_VOICE]), patch.object(
+            self.session, "start_asr", new_callable=AsyncMock,
+        ), patch.object(main.gemma, "tokenize", return_value=[1]):
+            await self.session.handle_event({"type": "session.start", "agent_task": task})
+        self.assertEqual(other.state.agent_task, main.DEFAULT_AGENT_TASK)
+        messages = main.gemma.answer_messages("Hello", "en", [], self.session.state.agent_task)
+        self.assertIn(task, messages[0]["content"])
+        self.assertIn(main.FINAL_SYSTEM, messages[0]["content"])
+        self.assertNotIn("₹15,000", messages[0]["content"])
+
+    async def test_overlong_agent_task_is_rejected_before_asr(self):
+        with patch.object(self.session, "start_asr", new_callable=AsyncMock) as start:
+            await self.session.handle_event({"type": "session.start", "agent_task": "x" * 1501})
+        start.assert_not_awaited()
+        self.ws.close.assert_awaited_once_with(code=1009)
+
+    async def test_unsupported_language_is_rejected_before_connecting(self):
+        with patch.object(self.session, "start_asr", new_callable=AsyncMock) as start:
+            await self.session.handle_event({"type": "session.start", "language": "en"})
+        start.assert_not_awaited()
+        self.ws.close.assert_awaited_once_with(code=1003)
+
+    async def test_asr_rejection_does_not_report_session_ready(self):
+        upstream = AsyncMock()
+        upstream.recv.return_value = json.dumps({"type": "error", "message": "ASR rejected session"})
+        with patch.object(main.websockets, "connect", new_callable=AsyncMock, return_value=upstream):
+            await self.session.start_asr()
+        self.ws.send_json.assert_awaited_once_with({"type": "error", "message": "ASR rejected session"})
+        self.assertIsNone(self.session.asr_task)
+
+    async def test_silence_after_playback_asks_llm_once_and_honors_its_decision(self):
+        session = self.session
+        for engage in (False, True):
+            with self.subTest(engage=engage), patch.object(main, "FOLLOW_UP_SILENCE_SECONDS", 0.01), patch.object(
+                main.gemma, "should_follow_up", return_value=engage,
+            ) as decide:
+                session.transcript_id = str(engage)
+                session.reply_id = "original"
+                session.reply_transcript_id = session.transcript_id
+                session.reply_action = "REPLY"
+                session.reply_played = False
+                session.audio_sent = 1.0
+                session.tts_pieces = [(0, "What day works for you?")]
+                self.start_reply.reset_mock()
+                event = {"type": "playback.done", "reply_id": "original"}
+                await session.handle_event(event)
+                task = session.follow_up_task
+                await session.handle_event(event)
+                decide.assert_not_awaited()
+                await asyncio.wait_for(task, 1)
+                decide.assert_awaited_once()
+                if engage:
+                    self.start_reply.assert_called_once_with(
+                        "", action="FOLLOW_UP", previous_reply="What day works for you?",
+                    )
+                else:
+                    self.start_reply.assert_not_called()
+
+    async def test_new_speech_cancels_pending_silence_follow_up(self):
+        session = self.session
+        session.reply_id = "original"
+        session.reply_transcript_id = session.transcript_id
+        session.reply_action = "REPLY"
+        session.audio_sent = 1.0
+        session.tts_pieces = [(0, "What day works for you?")]
+        with patch.object(main.gemma, "should_follow_up") as decide:
+            await session.handle_event({"type": "playback.done", "reply_id": "original"})
+            task = session.follow_up_task
+            await asyncio.sleep(0)
+            await self.asr("speech.started")
+            await asyncio.wait_for(task, 1)
+        decide.assert_not_awaited()
+        self.start_reply.assert_not_called()
 
     async def test_acknowledge_happens_at_most_once_per_turn(self):
         with patch.object(main, "ACK_COOLDOWN_SECONDS", 0.05), patch.object(
@@ -134,6 +212,32 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(second["assistant_active"])
         self.assertIn("tts.cancelled", [c.args[0]["type"] for c in self.ws.send_json.await_args_list])
         self.start_reply.assert_called_once_with("रुको, मुझे दूसरी तारीख चाहिए", action="REPLY")
+
+    async def test_important_new_detail_can_stop_an_in_flight_reply_without_keywords(self):
+        self.playing()
+        self.session.turn_task = asyncio.create_task(asyncio.sleep(10))
+        active_reply = self.session.turn_task
+        self.session.last_decision_started = time.monotonic()
+        with patch.object(main, "DECISION_MIN_INTERVAL_SECONDS", 60), patch.object(
+            main.gemma, "decide", return_value="STOP",
+        ) as decide:
+            await self.asr("speech.started")
+            await self.asr("transcript.partial", "मुझे दूसरी तारीख चाहिए")
+            await self.settle()
+        self.assertEqual(decide.await_args.args[0]["barge_in_candidate"], "मुझे दूसरी तारीख चाहिए")
+        self.assertTrue(active_reply.cancelled())
+        self.assertIn("tts.cancelled", [c.args[0]["type"] for c in self.ws.send_json.await_args_list])
+
+    async def test_brief_backchannel_does_not_interrupt_an_in_flight_reply(self):
+        self.playing()
+        self.session.turn_task = asyncio.create_task(asyncio.sleep(10))
+        with patch.object(main.gemma, "decide") as decide:
+            await self.asr("speech.started")
+            await self.asr("transcript.partial", "हाँ जी")
+            await self.settle()
+        decide.assert_not_awaited()
+        self.assertFalse(self.session.turn_task.done())
+        self.assertTrue(main.has_stop_intent("रुको ज़रा"))
 
     async def test_backchannel_and_interjection_do_not_consume_input(self):
         with patch.object(main.gemma, "decide", side_effect=["ACKNOWLEDGE", "INTERRUPT", "REPLY"]) as decide:
@@ -261,12 +365,18 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
             while (phrase := await self.session.tts_queue.get()) is not None:
                 spoken.append(phrase)
 
+        context = self.session.conversation_state()
+        context["current_turn"].update(text="मेरी सैलरी देर से आ रही है", long_user_turn=True)
         with patch.object(self.session, "play_speech", side_effect=play), patch.object(
-            main.gemma, "respond_stream", return_value="अच्छा, समझ गया।",
+            main.gemma, "respond_stream", side_effect=["अच्छा, समझ गया।", "सैलरी किस दिन आएगी?"],
         ) as generate:
-            await self.session.run_turn("ack-id", "मेरी बात", "ACKNOWLEDGE", self.session.conversation_state())
-        self.assertEqual(spoken, [main.LIVE_CUES["hi"][0]])
-        generate.assert_not_awaited()
+            for action in ("ACKNOWLEDGE", "INTERRUPT"):
+                self.session.tts_offset = 0
+                self.session.spoken_sentences.clear()
+                await self.session.run_turn(action, context["current_turn"]["text"], action, context)
+        self.assertEqual(spoken, ["अच्छा, समझ गया।", "सैलरी किस दिन आएगी?"])
+        self.assertEqual(generate.await_count, 2)
+        self.assertTrue(all(call.kwargs["context"] == context for call in generate.await_args_list))
 
     async def test_sustained_mic_cues_without_new_asr_revision(self):
         session = self.session

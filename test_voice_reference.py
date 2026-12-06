@@ -39,8 +39,13 @@ class ReferenceTests(unittest.TestCase):
                     self.assertEqual((clip.getnchannels(), clip.getframerate(), clip.getsampwidth()), (1, 24000, 2))
                     self.assertAlmostEqual(clip.getnframes() / 24000, 3, places=1)
 
+    def test_full_30_second_upload_is_preserved(self):
+        pcm = base64.b64decode(reference_wav(reference_audio(seconds=30)))
+        with wave.open(io.BytesIO(pcm)) as clip:
+            self.assertEqual(clip.getnframes(), 30 * 24000)
+
     def test_malformed_and_oversized_duration_fail_before_maya(self):
-        for encoded, reason in [('$$', 'Invalid'), (reference_audio(seconds=11), 'longer than 10')]:
+        for encoded, reason in [('$$', 'Invalid'), (reference_audio(seconds=31), 'longer than 30')]:
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                 reference_wav(encoded)
 

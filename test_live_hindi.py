@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import subprocess
+import time
 
 import httpx
 import websockets
@@ -26,7 +27,8 @@ async def main() -> None:
     key = os.getenv("AGENT_API_KEY")
     headers = {"x-api-key": key} if key else {}
     async with websockets.connect(uri, additional_headers=headers) as ws:
-        await ws.send(json.dumps({"type": "session.start", "language": "hi", "voice": "Ahana"}))
+        await ws.send(json.dumps({"type": "session.start", "language": "hi", "voice": "Ahana",
+                                  "agent_task": os.getenv("VANI_AGENT_TASK", "")}))
         event = json.loads(await asyncio.wait_for(ws.recv(), 20))
         if event["type"] != "session.ready":
             raise RuntimeError(event.get("message", event["type"]))
@@ -45,10 +47,18 @@ async def main() -> None:
         model_revisions = set()
         live_contexts = set()
         applied = []
+        reply_started = first_text = first_audio = None
+        show_reply = os.getenv("VANI_SHOW_REPLY") == "1"
+        test_follow_up = os.getenv("VANI_TEST_FOLLOW_UP") == "1"
+        follow_up_decision = follow_up_audio = False
+        playback_done_at = None
+        audio_seconds = 0.0
+        final_reply = None
         try:
             async with asyncio.timeout(90):
                 while not (saw_final and live_contexts and applied
-                           and reply_id in audio_replies):
+                           and reply_id in audio_replies and (not show_reply or final_reply is not None)
+                           and (not test_follow_up or follow_up_decision and follow_up_audio)):
                     event = json.loads(await ws.recv())
                     match event["type"]:
                         case "error":
@@ -69,17 +79,52 @@ async def main() -> None:
                         case "decision":
                             if event["status"] == "applied":
                                 applied.append(event["action"])
-                            print(f"Revision {event['revision']}: {event['action']} ({event['status']})", flush=True)
+                            print(f"Revision {event['revision']}: {event['action']} ({event['status']}), "
+                                  f"decision={event.get('latency_ms', '?')} ms", flush=True)
                         case "response.start" if event.get("action") == "REPLY":
                             reply_id = event["reply_id"]
+                            reply_started = time.monotonic()
+                            first_text = first_audio = None
+                            final_reply = None
+                            audio_seconds = 0.0
+                        case "response.start" if event.get("action") == "FOLLOW_UP":
+                            assert follow_up_decision
+                            follow_up_id = event["reply_id"]
+                        case "tts.end" if test_follow_up and event.get("reply_id") == reply_id:
+                            await asyncio.sleep(audio_seconds)
+                            playback_done_at = time.monotonic()
+                            await ws.send(json.dumps({"type": "playback.done", "reply_id": reply_id}))
+                        case "follow_up.decision" if test_follow_up:
+                            assert playback_done_at is not None
+                            elapsed = time.monotonic() - playback_done_at
+                            assert elapsed >= 5.5
+                            assert event["action"] == "FOLLOW_UP", event
+                            follow_up_decision = True
+                            print(f"Gemma selected FOLLOW_UP {elapsed:.2f}s after playback ended", flush=True)
+                        case "response.partial" | "response.text" if event.get("reply_id") == reply_id:
+                            if reply_started is not None and first_text is None:
+                                first_text = time.monotonic() - reply_started
+                            if event["type"] == "response.text":
+                                final_reply = event["text"]
                         case "tts.audio" if event.get("label") == "final" and event.get("audio"):
                             audio_replies.add(event["reply_id"])
+                            if event["reply_id"] == reply_id:
+                                audio_seconds += (len(event["audio"].rstrip("=")) * 3 // 4) / (2 * event["sample_rate"])
+                            elif follow_up_decision and event["reply_id"] == follow_up_id:
+                                follow_up_audio = True
+                            if event["reply_id"] == reply_id and reply_started is not None and first_audio is None:
+                                first_audio = time.monotonic() - reply_started
         finally:
             producer.cancel()
             await asyncio.gather(producer, return_exceptions=True)
     print(f"Live Hindi smoke passed: {len(asr_revisions)} ASR revisions, "
           f"{len(model_revisions)} Gemma decisions, {len(live_contexts)} live contexts, "
           f"actions {applied}, Gemma reply, matching Maya audio.")
+    if first_audio is not None:
+        print(f"From reply start: first audio {first_audio:.2f}s"
+              + (f", first visible text {first_text:.2f}s" if first_text is not None else ""))
+    if show_reply:
+        print(f"Agent reply: {final_reply}")
 
 
 if __name__ == "__main__":

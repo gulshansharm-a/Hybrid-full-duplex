@@ -16,6 +16,6 @@ export PORT="${PORT:-9000}"
 export AGENT_API_KEY="${AGENT_API_KEY:-$(cat "$BASE/.secrets/agent_api_key")}"
 entry="$BASE/main.py"
 [[ -f "$entry" ]] || entry="$BASE/app/main.py"
-python="$BASE/venvs/orchestrator/bin/python"
+python="${VANI_ORCHESTRATOR_PYTHON:-$BASE/venvs/orchestrator/bin/python}"
 [[ -x "$python" ]] || python=python3
 exec "$python" "$entry"

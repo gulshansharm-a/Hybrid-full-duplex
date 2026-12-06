@@ -20,6 +20,16 @@
 !audio_apm.cc
 !AUDIO_FRONTEND.md
 !build_audio_apm.sh
+!download_models_parallel.py
+!export_runtime.sh
+!start_restored.sh
+!upload_runtime.py
+!restore_runtime.py
+!MIGRATION.md
+!runtime/
+!runtime/parts/
+!runtime/parts/*.part
+!runtime/manifest.json
 !test_*.py
 !indicconformer-realtime-asr/
 !indicconformer-realtime-asr/**

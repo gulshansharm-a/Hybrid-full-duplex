@@ -9,7 +9,7 @@ import av
 
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 RATE = 24_000
-MAX_SECONDS = 10
+MAX_SECONDS = 30
 
 
 def reference_wav(encoded: str) -> str:
@@ -33,7 +33,7 @@ def reference_wav(encoded: str) -> str:
     def append(frames):
         for frame in frames:
             if len(pcm) + frame.samples * 2 > RATE * MAX_SECONDS * 2:
-                raise ValueError("Recording is longer than 10 seconds. Trim it and enter only the words in that clip.")
+                raise ValueError(f"Recording is longer than {MAX_SECONDS} seconds. Trim it and enter only the words in that clip.")
             pcm.extend(bytes(frame.planes[0])[:frame.samples * 2])
 
     try:
@@ -48,7 +48,7 @@ def reference_wav(encoded: str) -> str:
     except av.FFmpegError as exc:
         raise ValueError("The reference recording could not be decoded. Try exporting it again.") from exc
     if len(pcm) < RATE:  # 0.5 seconds of PCM16.
-        raise ValueError("Recording is too short. Use a clean 3–10 second clip.")
+        raise ValueError("Recording is too short. Use at least 0.5 seconds of audio; 3–10 seconds works best.")
 
     wav = io.BytesIO()
     with wave.open(wav, "wb") as out:
