@@ -18,9 +18,9 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(interval.stop)
         self.addAsyncCleanup(self.session.cleanup)
 
-    async def asr(self, kind, text=""):
+    async def asr(self, kind, text="", *, stable=True):
         async with self.session.turn_lock:
-            await self.session.handle_asr_event({"type": kind, "text": text, "is_stable": True})
+            await self.session.handle_asr_event({"type": kind, "text": text, "is_stable": stable})
 
     async def settle(self):
         while (task := self.session.decision_task) is not None and not task.done():
@@ -141,7 +141,7 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main.gemma, "decide", side_effect=["STOP", "WAIT"]) as decide:
             await self.asr("transcript.partial", "रुको ज़रा")
             await self.settle()
-        self.assertTrue(decide.await_args_list[0].args[0]["observation_only"])
+        decide.assert_not_awaited()
         self.assertIn("tts.cancelled", [c.args[0]["type"] for c in self.ws.send_json.await_args_list])
         self.assertFalse(self.session.input_committed)
 
@@ -150,7 +150,7 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
         self.session.audio_sent = 2.0
         with patch.object(main.gemma, "decide", return_value="WAIT") as decide:
             await self.asr("speech.started")
-            await self.asr("transcript.partial", "मेरी बात सुनो")
+            await self.asr("transcript.partial", "मेरी बात सुनो", stable=False)
             await self.settle()
             for position, playing in [(0.1, True), (0.2, True), (0.3, False)]:
                 await self.session.handle_event({"type": "playback.progress", "reply_id": "old-reply",
@@ -195,21 +195,22 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_cuts_playback_then_rechecks_the_user(self):
         self.playing()
+        self.session.reply_action = "REPLY"
+        self.session.reply_input = "What is available?"
         self.session.audio_sent = 3
         self.session.tts_pieces = [(0, "First sentence."), (2, "Second sentence.")]
+        self.session.piece_ends = {0: 2, 2: 3}
         await self.session.handle_event({"type": "playback.progress", "reply_id": "old-reply",
                                          "position_seconds": 2.3, "playing": True})
-        with patch.object(main.gemma, "decide", side_effect=["STOP", "WAIT", "REPLY"]) as decide:
+        with patch.object(main.gemma, "decide", return_value="KEEP_SAYING") as decide:
             await self.asr("speech.started")
             await self.asr("transcript.partial", "रुको, मुझे")
             await self.settle()
             await self.asr("transcript.final", "रुको, मुझे दूसरी तारीख चाहिए")
             await self.settle()
-        first, second, _ = [call.args[0]["state"] for call in decide.await_args_list]
-        self.assertEqual(first["tts_current_piece"], "Second sentence.")
-        self.assertEqual(first["tts_position_seconds"], 2.3)
-        self.assertTrue(first["tts_playing"])
-        self.assertFalse(second["assistant_active"])
+        decide.assert_not_awaited()
+        self.assertIn("First sentence.", self.session.history[-1]["content"])
+        self.assertNotIn("Second sentence.", self.session.history[-1]["content"])
         self.assertIn("tts.cancelled", [c.args[0]["type"] for c in self.ws.send_json.await_args_list])
         self.start_reply.assert_called_once_with("रुको, मुझे दूसरी तारीख चाहिए", action="REPLY")
 
@@ -219,14 +220,33 @@ class TurnControllerTests(unittest.IsolatedAsyncioTestCase):
         active_reply = self.session.turn_task
         self.session.last_decision_started = time.monotonic()
         with patch.object(main, "DECISION_MIN_INTERVAL_SECONDS", 60), patch.object(
-            main.gemma, "decide", return_value="STOP",
+            main.gemma, "decide", return_value="KEEP_SAYING",
         ) as decide:
             await self.asr("speech.started")
             await self.asr("transcript.partial", "मुझे दूसरी तारीख चाहिए")
             await self.settle()
-        self.assertEqual(decide.await_args.args[0]["barge_in_candidate"], "मुझे दूसरी तारीख चाहिए")
+        decide.assert_not_awaited()
         self.assertTrue(active_reply.cancelled())
         self.assertIn("tts.cancelled", [c.args[0]["type"] for c in self.ws.send_json.await_args_list])
+
+    async def test_stop_only_cancels_once_and_does_not_reply(self):
+        self.playing()
+        with patch.object(main.gemma, "decide") as decide:
+            await self.asr("speech.started")
+            await self.asr("transcript.partial", "बस करो")
+            await self.asr("transcript.final", "बस करो।")
+            await self.settle()
+        decide.assert_not_awaited()
+        self.start_reply.assert_not_called()
+        self.assertEqual([c.args[0]["type"] for c in self.ws.send_json.await_args_list].count("tts.cancelled"), 1)
+
+    async def test_one_word_correction_replaces_active_reply(self):
+        self.playing()
+        await self.asr("speech.started")
+        await self.asr("transcript.final", "कल।")
+        await self.settle()
+        self.assertIsNone(self.session.reply_id)
+        self.start_reply.assert_called_once_with("कल।", action="REPLY")
 
     async def test_brief_backchannel_does_not_interrupt_an_in_flight_reply(self):
         self.playing()

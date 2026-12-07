@@ -865,6 +865,12 @@ STOP_INTENT = re.compile(
     r"(?:^|\s)(?:रुको|रुकिए|रुकिये|रुक|नहीं|नही|ना|सुनो|सुनिए|सुनिये|बंद|गलत|बकवास|झूठ|"
     r"छोड़ो|छोडो|रहने दो|stop|wait|hold|enough|wrong|shut|quiet|no)(?=\s|$)"
 )
+STOP_COMMAND = re.compile(
+    r"^(?:please |प्लीज )?(?:stop(?: talking| speaking)?|wait(?: a second)?|hold on|enough|"
+    r"रुको|रुकिए|रुकिये|रुक जाओ|बस(?: करो| कीजिए)?|बंद करो|चुप रहो|मत बोलो|"
+    r"ruko|ruk jao|bas karo|band karo|mat bolo)(?: please| प्लीज| ज़रा| जरा)?(?=\s|$)"
+)
+SHORT_CORRECTIONS = {"कल", "आज", "नहीं", "नही", "गलत", "no", "kal", "aaj"}
 
 
 def meaningful_words(text: str) -> list[str]:
@@ -1230,6 +1236,7 @@ class Converse:
         self.reply_input = ""
         self.reply_action = ""
         self.stopped_for_input = False
+        self.stop_command_prefix = ""
         self.last_action = "WAIT"
 
     async def send(self, obj: dict[str, Any]) -> None:
@@ -1535,7 +1542,8 @@ class Converse:
         text = str(event.get("text") or "").strip()
         if kind in ("transcript.partial", "transcript.final") and is_filler(text):
             text = ""
-        if kind == "transcript.final" and is_transcript_fragment(text):
+        if (kind == "transcript.final" and is_transcript_fragment(text)
+                and norm_text(text) not in SHORT_CORRECTIONS):
             text = ""
         if kind == "speech.started":
             self.cancel_follow_up()
@@ -1568,6 +1576,7 @@ class Converse:
                 del self.timeline[:-80]
                 self.transcript_id = uuid.uuid4().hex
                 self.input_committed = self.acknowledged = self.stopped_for_input = False
+                self.stop_command_prefix = ""
                 self.interjected = False
                 self.interjected_text = None
                 self.early_reply_text = None
@@ -1668,16 +1677,21 @@ class Converse:
         return bool(replied) and self.reply_transcript_id == self.transcript_id \
             and is_noisy_addition(replied, text) and not has_stop_intent(text)
 
+    def overlapping_input(self, text: str) -> str:
+        added = norm_text(text)
+        prior = self.stop_command_prefix or (
+            norm_text(self.reply_input or "") if self.reply_transcript_id == self.transcript_id else ""
+        )
+        if prior and (added == prior or prior.startswith(added + " ")):
+            return ""
+        if prior and added.startswith(prior + " "):
+            return added[len(prior) + 1:]
+        return added
+
     def barge_in_candidate(self, text: str) -> str:
         if not self.assistant_active() or self.is_noise_tail(text):
             return ""
-        added = norm_text(text)
-        if self.reply_transcript_id == self.transcript_id:
-            prior = norm_text(self.reply_input or "")
-            if added == prior:
-                return ""
-            if prior and added.startswith(prior + " "):
-                added = added[len(prior) + 1:]
+        added = self.overlapping_input(text)
         return added if has_stop_intent(added) or len(meaningful_words(added)) >= 2 else ""
 
     async def on_transcript(self, text: str, stable: bool, final: bool) -> None:
@@ -1710,13 +1724,37 @@ class Converse:
         self.state.last_partial = text
         self.state.committed = text if stable else ""
         noise_tail = self.is_noise_tail(text)
-        if final and (self.answered_turn_id == self.transcript_id
+        active = self.assistant_active()
+        added = self.overlapping_input(text) if active or self.stopped_for_input else norm_text(text)
+        command = STOP_COMMAND.match(added)
+        stop_only = command is not None and not added[command.end():].strip()
+        confirmed = (stable or final) and bool(meaningful_words(added) or has_stop_intent(added))
+        if active and (command or confirmed and not noise_tail):
+            if self.reply_transcript_id == self.transcript_id:
+                self.stop_command_prefix = norm_text(self.reply_input or "")
+                self.answered_turn_id = None
+            self.early_reply_text = self.keep_saying_text = None
+            self.input_committed = False
+            self.stopped_for_input = True
+            self.last_action = "STOP"
+            await self.stop_decision()
+            await self.interrupt("explicit stop" if command else "new user speech")
+            noise_tail = False
+        if stop_only:
+            self.cancel_follow_up()
+            await self.stop_decision()
+            if final:
+                self.input_committed = True
+                self.reset_endpoint()
+        elif final and (self.answered_turn_id == self.transcript_id
                       or norm_text(text) == self.early_reply_text or noise_tail):
             self.input_committed = True
             self.reset_endpoint()
+        elif final and self.stopped_for_input:
+            self.endpoint_recheck = True
         if changed:
             self.transcript_revision += 1
-        if (changed or not self.input_committed) and not noise_tail:
+        if not stop_only and (changed or not self.input_committed) and not noise_tail:
             self.schedule_decision(observation=self.input_committed,
                                    urgent=final or self.pause_reached or self.endpoint_recheck)
         await self.send({
@@ -1728,6 +1766,10 @@ class Converse:
     def schedule_decision(self, *, observation: bool = False, urgent: bool = False) -> None:
         if not self.state.last_partial or self.input_committed and not observation:
             return
+        added = self.overlapping_input(self.state.last_partial) if self.stopped_for_input else norm_text(self.state.last_partial)
+        command = STOP_COMMAND.match(added)
+        if command and not added[command.end():].strip():
+            return
         if is_filler(self.state.last_partial):
             self.last_action = "WAIT"
             self.pending_decision = None
@@ -1735,6 +1777,8 @@ class Converse:
         if self.answered_turn_id == self.transcript_id and not self.assistant_active():
             return
         force_reply = not observation and self.endpoint_reply_due()
+        if self.stopped_for_input and not self.assistant_active() and not force_reply:
+            return
         cue = None if observation or force_reply else self.speech_cue_due()
         barge_in = self.barge_in_candidate(self.state.last_partial)
         key = (*self.decision_key(), cue)
@@ -2142,6 +2186,8 @@ class Converse:
         self.reply_action = action
         if action == "REPLY":
             self.answered_turn_id = self.transcript_id
+            self.stopped_for_input = False
+            self.stop_command_prefix = ""
         self.reply_input = transcript if action != "ACKNOWLEDGE" else ""
         self.reply_history_index = None
         self.reply_audio_until = self.audio_sent = 0.0
@@ -2305,13 +2351,16 @@ class Converse:
         reply_id, self.reply_id = self.reply_id, None
         task = self.turn_task
         if notify and was_active and self.reply_input and self.reply_action != "FOLLOW_UP":
+            heard = " ".join(text for offset, text in self.tts_pieces
+                             if self.playback_logged.get(offset, {}).get("audio_complete"))
+            interrupted = f"{heard}\n{INTERRUPTED_REPLY}" if heard else INTERRUPTED_REPLY
             if self.reply_history_index is None:
                 self.history.extend((
                     {"role": "user", "content": self.reply_input},
-                    {"role": "assistant", "content": INTERRUPTED_REPLY},
+                    {"role": "assistant", "content": interrupted},
                 ))
             else:
-                self.history[self.reply_history_index]["content"] = INTERRUPTED_REPLY
+                self.history[self.reply_history_index]["content"] = interrupted
         if task is not None and not task.done():
             task.cancel()
         if notify and reply_id is not None:
